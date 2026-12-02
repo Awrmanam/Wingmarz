@@ -575,6 +575,7 @@ async def _render_trial_center(message: Message) -> None:
             [await _button("تنظیم تست رایگان کانفیگ", "ux:trialadmin:config", icon_key="test", fallback="🧪")],
             [await _button("تنظیم تست پنل", "ux:trialadmin:panel", icon_key="panel", fallback="🧩")],
             [await _button("انتخاب پنل‌های قابل تست", "ux:trialadmin:plans", fallback="📦")],
+            [await _button("🖼 تصویر کارت QR تست", "trialcard:home", fallback="🖼")],
             [await _button("خانه", "back_to_main", icon_key="home", fallback="🏠")],
         ]),
     )
