@@ -126,7 +126,7 @@ async def _editor(message: Message, state: FSMContext, *, edit=False):
         [_btn("➕ افزودن دکمه", "pb:add", "primary")],
         [_btn("↶ حذف آخرین دکمه", "pb:pop"), _btn(f"چیدمان {2 if columns == 1 else 1} ستونه", "pb:columns")],
         [_btn("✅ پیش‌نمایش و ثبت", "pb:confirm", "success")],
-        [_btn("🔙 بازگشت / لغو", "pb:cancel")],
+        [_btn("🔙 بازگشت", "pb:cancel")],
     ]
     if edit:
         await message.edit_text("\n".join(lines), reply_markup=_kb(rows))
@@ -379,7 +379,7 @@ async def post_confirm(callback: CallbackQuery, state: FSMContext):
         "با تأیید، فقط دکمه‌های همان پست کانال ویرایش می‌شوند.",
         reply_markup=_kb([
             [_btn("✅ ثبت دکمه‌ها روی پست", "pb:apply", "success")],
-            [_btn("🔙 اصلاح دکمه‌ها", "pb:editor")],
+            [_btn("🔙 بازگشت و اصلاح", "pb:editor")],
         ]),
     )
     await callback.answer()
