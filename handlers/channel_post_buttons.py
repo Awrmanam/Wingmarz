@@ -286,13 +286,14 @@ async def post_support_value(message: Message, state: FSMContext):
         url = _validate_url(raw)
     except ValueError as exc:
         return await message.answer(str(exc))
+    previous_support = await db.get_setting("post_buttons_support_url") or "https://t.me/armanstore2_support"
     if not await db.set_setting("post_buttons_support_url", url):
         return await message.answer("ثبت لینک پشتیبانی انجام نشد.")
     data = await state.get_data()
     buttons = list(data.get("buttons", []))
     # Replace the old support shortcut if it was one of the default buttons.
     # Never overwrite arbitrary external/Mirza links.
-    old = "https://t.me/armanstore2_support"
+    old = previous_support
     for item in buttons:
         if item.get("title") == "🎧 پشتیبانی" and item.get("url") == old:
             item["url"] = url
