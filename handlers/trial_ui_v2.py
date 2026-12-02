@@ -77,7 +77,7 @@ async def _home_callback(user_id: int) -> str:
     return "back_to_admin_main" if await db.is_admin_authorized(int(user_id)) else "public_back_main"
 
 
-async def _active_config_result(user_id: int) -> dict[str, Any] | None:
+async def _active_config_result(user_id: int, service_id: int | None = None) -> dict[str, Any] | None:
     """Rebuild the delivery card for the caller's still-active config trial.
 
     Trial issuance is recorded in ``trial_issues``. Reopening it must never issue
@@ -86,7 +86,7 @@ async def _active_config_result(user_id: int) -> dict[str, Any] | None:
     """
     if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
         return None
-    issue = await load_active_trial(int(user_id), provider="rebecca")
+    issue = await load_active_trial(int(user_id), provider="rebecca", service_id=service_id)
     if not issue:
         return None
     expire_at = int(issue.get("expire_at") or 0)
@@ -189,7 +189,8 @@ async def trial_root(callback: CallbackQuery, state: FSMContext):
 )
 async def trial_config_picker(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    active = await _active_config_result(callback.from_user.id)
+    from trial_service_quota import per_service_enabled
+    active = None if await per_service_enabled() else await _active_config_result(callback.from_user.id)
     if active:
         await render_config_result(callback.message, callback.from_user.id, active, edit=True)
         await callback.answer("تست فعال شما")
@@ -214,7 +215,8 @@ async def trial_config_command(message: Message, state: FSMContext):
         from handlers.trial_experience import public_config_trial_command
         await public_config_trial_command(message, state)
         return
-    active = await _active_config_result(message.from_user.id)
+    from trial_service_quota import per_service_enabled
+    active = None if await per_service_enabled() else await _active_config_result(message.from_user.id)
     if active:
         await render_config_result(message, message.from_user.id, active, edit=False)
         return
@@ -255,19 +257,19 @@ async def issue_config_trial(callback: CallbackQuery, state: FSMContext):
         await callback.answer("نامعتبر", show_alert=True)
         return
 
-    # Idempotency guard: an old/stale service-picker message must never issue a
-    # second config while the same user already owns an active trial. This also
-    # protects us if a legacy callback reaches this handler directly.
+    # Reopening is scoped to the selected service when the optional service
+    # quota is enabled. The default global cooldown behavior is unchanged.
     await state.clear()
-    active = await _active_config_result(callback.from_user.id)
-    if active:
-        await render_config_result(callback.message, callback.from_user.id, active, edit=True)
-        await callback.answer("تست فعال شما")
-        return
-
     service = await service_marketplace_service.get_service_by_catalog_id(catalog_id)
     if not service:
         await callback.answer("این سرویس دیگر فعال نیست.", show_alert=True)
+        return
+    from trial_service_quota import per_service_enabled
+    sid = int(service.rebecca_service_id) if await per_service_enabled() else None
+    active = await _active_config_result(callback.from_user.id, service_id=sid)
+    if active:
+        await render_config_result(callback.message, callback.from_user.id, active, edit=True)
+        await callback.answer("تست فعال همین سرویس")
         return
     try:
         result = await service_marketplace_service.issue_config_trial_for_service(
