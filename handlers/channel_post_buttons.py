@@ -23,7 +23,7 @@ from database import db
 
 logger = logging.getLogger(__name__)
 post_buttons_router = Router(name="post_buttons")
-MAX_BUTTONS = 60
+MAX_BUTTONS = 100
 PUBLIC_POST = re.compile(r"https?://(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{4,31})/([1-9]\d*)(?:\?.*)?/?$")
 PRIVATE_POST = re.compile(r"https?://(?:www\.)?t\.me/c/([1-9]\d*)/([1-9]\d*)(?:\?.*)?/?$")
 
@@ -37,7 +37,10 @@ class PostButtonStates(StatesGroup):
 def _owner(event) -> bool:
     # Channel post editor is restricted to the same staff authority as other
     # Wingmarz administrative operations, never to anonymous channel users.
-    return bool(event.from_user and is_staff(int(event.from_user.id)))
+    msg = getattr(event, 'message', event)
+    chat = getattr(msg, 'chat', None)
+    private = str(getattr(chat, 'type', '')).lower().split('.')[-1] == 'private'
+    return bool(private and event.from_user and is_staff(int(event.from_user.id)))
 
 
 def _kb(rows):
@@ -198,7 +201,7 @@ async def post_add(callback: CallbackQuery, state: FSMContext):
         await callback.answer("ابتدا پست را انتخاب کن.", show_alert=True)
         return
     if len(data.get("buttons", [])) >= MAX_BUTTONS:
-        return await callback.answer("سقف ۶۰ دکمه برای هر پست.", show_alert=True)
+        return await callback.answer("سقف ۱۰۰ دکمه برای هر پست.", show_alert=True)
     await state.set_state(PostButtonStates.title)
     await callback.message.answer("متن دکمه جدید را بفرست (حداکثر ۶۴ کاراکتر).",
                                   reply_markup=_kb([[_btn("🔙 بازگشت", "pb:editor")]]))
