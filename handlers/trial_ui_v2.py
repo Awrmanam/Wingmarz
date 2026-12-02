@@ -210,6 +210,9 @@ async def trial_panel_picker(callback: CallbackQuery, state: FSMContext):
 
 @trial_ui_v2_router.message(Command("test"))
 async def trial_config_command(message: Message, state: FSMContext):
+    if (str(getattr(message.chat, "type", "")).lower().split(".")[-1] != "private"
+            or int(message.chat.id) != int(message.from_user.id)):
+        return await message.answer("برای دریافت تست به گفتگوی خصوصی ربات برو.")
     await state.clear()
     if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
         from handlers.trial_experience import public_config_trial_command
@@ -252,6 +255,10 @@ def _catalog_id(data: str | None) -> int | None:
 
 @trial_ui_v2_router.callback_query(F.data.startswith("trialv2:cfg:") | F.data.startswith("svcmarket:trialcfg:"))
 async def issue_config_trial(callback: CallbackQuery, state: FSMContext):
+    chat = getattr(callback.message, "chat", None)
+    if (str(getattr(chat, "type", "")).lower().split(".")[-1] != "private"
+            or int(getattr(chat, "id", 0)) != int(callback.from_user.id)):
+        return await callback.answer("تست را فقط در گفتگوی خصوصی ربات دریافت کن.", show_alert=True)
     catalog_id = _catalog_id(callback.data)
     if not catalog_id:
         await callback.answer("نامعتبر", show_alert=True)
