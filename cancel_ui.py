@@ -69,12 +69,20 @@ async def decorate_cancel(method: Any) -> None:
             return
         rows=[]
         found=False
+        # A visible Back action already gives a navigation escape route. Do not
+        # add the global Cancel button beside it on every submenu.
+        has_back=any(
+            re.search(r"(?:بازگشت|برگشت|\bback\b)",str(b.text or ""),re.IGNORECASE)
+            for row in markup.inline_keyboard for b in row
+        )
         for row in markup.inline_keyboard:
             new_row=[]
             for button in row:
                 cb=str(button.callback_data or "")
                 label=str(button.text or "")
                 if cb==CANCEL_CALLBACK:
+                    if has_back:
+                        continue
                     # Outgoing API messages can pass through formatting more
                     # than once. Already-canonical buttons must be idempotent.
                     new_row.append(button)
@@ -95,8 +103,9 @@ async def decorate_cancel(method: Any) -> None:
                         new_row.append(button)
                 else:
                     new_row.append(button)
-            rows.append(new_row)
-        if not found:
+            if new_row:
+                rows.append(new_row)
+        if not found and not has_back:
             rows.append([await _cancel_button()])
         method.reply_markup=markup.model_copy(update={"inline_keyboard":rows})
         return
