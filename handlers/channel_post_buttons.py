@@ -431,6 +431,10 @@ async def channel_purchase_deeplink(message: Message, state: FSMContext):
         await _home(draft)
         return
     from utils.notify import format_traffic_size, seconds_to_days
+    from handlers.home_navigation import has_admin_account
+    # Preserve the existing reseller-vs-new-customer checkout path, including
+    # role-specific payment presentation and KYC guards.
+    is_reseller = await has_admin_account(int(message.from_user.id))
     plans = await db.get_plans(only_active=True)
     if not plans:
         await message.answer("فعلاً پلن نمایندگی فعالی برای خرید وجود ندارد.")
@@ -442,6 +446,7 @@ async def channel_purchase_deeplink(message: Message, state: FSMContext):
         days = "نامحدود" if plan.time_limit_seconds is None else f"{seconds_to_days(plan.time_limit_seconds)} روز"
         users = "نامحدود" if plan.max_users is None else f"{plan.max_users} کاربر"
         lines.append(f"• {escape(plan.name)} | {traffic} | {days} | {users} | {plan.price:,} تومان")
-        rows.append([_btn(f"سفارش #{plan.id} - {plan.name}"[:64], f"public_order_{plan.id}")])
+        callback_name = f"admin_order_{plan.id}" if is_reseller else f"public_order_{plan.id}"
+        rows.append([_btn(f"سفارش #{plan.id} - {plan.name}"[:64], callback_name)])
     rows.append([_btn("🔙 صفحه اصلی", "back_to_admin_main")])
     await message.answer("\n".join(lines), reply_markup=_kb(rows))
