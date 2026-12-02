@@ -9,7 +9,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, BufferedInputFile
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, BufferedInputFile, CopyTextButton
 from trial_delivery import (
     connection_url,
     save_connections,
@@ -283,28 +283,60 @@ async def issue_config_trial(callback: CallbackQuery, state: FSMContext):
 
 
 async def render_config_result(message, user_id, result, *, edit=False):
+    """Deliver one private QR card with the same connection/expiry ledger.
+
+    The photo is optional: failing to render it must never lose the text/link
+    delivery. We never reveal an account in a group or another user's chat.
+    """
+    chat = getattr(message, "chat", None)
+    if str(getattr(chat, "type", "")).lower().split(".")[-1] != "private" or int(getattr(chat, "id", 0)) != int(user_id):
+        await message.answer("برای مشاهده تست، گفتگوی خصوصی ربات را باز کنید.")
+        return
+
     minutes = max(1, math.ceil((int(result["expire_at"]) - time.time()) / 60))
-    body = await _template(
-        "trial_v2_config_success",
-        traffic=await format_traffic_size(int(result["traffic_bytes"])),
-        minutes=minutes,
-    )
+    traffic = await format_traffic_size(int(result["traffic_bytes"]))
+    body = await _template("trial_v2_config_success", traffic=traffic, minutes=minutes)
     rows = []
     url = connection_url(result.get("subscription_url"))
+    links = list(dict.fromkeys(str(x).strip() for x in result.get("links", []) if str(x).strip()))
     if not url:
-        url = next((connection_url(x) for x in result.get("links", []) if connection_url(x)), None)
+        url = next((connection_url(x) for x in links if connection_url(x)), None)
     if url:
-        rows.append([await _button("دریافت لینک اتصال", url=url, icon_key="link", fallback="🔗")])
-    elif result.get("links"):
+        rows.append([await _button("🔗 باز کردن اشتراک", url=url, icon_key="link")])
+        if len(url) <= 256:
+            rows.append([InlineKeyboardButton(
+                text="📋 کپی لینک اشتراک", copy_text=CopyTextButton(text=url), style="primary"
+            )])
+    if links:
         token = await save_connections(user_id, result)
-        rows.append([await _button("دریافت فایل اتصال", f"trialv2:links:{token}", icon_key="link", fallback="🔗")])
-    else:
-        body += "\n\nلینک اتصال دریافت نشد؛ لطفاً با پشتیبانی تماس بگیرید."
-        rows.append([await _button("پشتیبانی", "support:home", fallback="🎧")])
-    rows.append([await _button("بازگشت", "trialv2:root", icon_key="back", fallback="⬅️")])
-    send = message.edit_text if edit else message.answer
-    await send(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        rows.append([await _button("📥 دریافت لیست کانفیگ‌ها", f"trialv2:links:{token}")])
+    elif not url:
+        body += "\n\nلینک اتصال دریافت نشد؛ با پشتیبانی تماس بگیر."
+    rows.append([await _button("🎧 پشتیبانی", "support:home")])
+    rows.append([await _button("🛒 خرید سرویس کامل", "public_buy_reseller")])
+    rows.append([await _button("🔙 بازگشت", "trialv2:root")])
+    markup = InlineKeyboardMarkup(inline_keyboard=rows)
 
+    qr_data = url or next((link for link in links if link.startswith(
+        ("vless://", "vmess://", "trojan://", "ss://", "wg://", "wireguard://")
+    )), None)
+    if qr_data:
+        try:
+            from trial_card import render_for_bot
+            picture = await render_for_bot(message.bot, result, qr_data, traffic)
+            await message.answer_photo(picture, caption=body[:1024], reply_markup=markup)
+            if edit:
+                try:
+                    await message.edit_text("✅ تست شما در پیام جدید ارسال شد.")
+                except Exception:
+                    pass
+            return
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Trial card rendering failed (text fallback)")
+
+    send = message.edit_text if edit else message.answer
+    await send(body, reply_markup=markup)
 
 @trial_ui_v2_router.callback_query(F.data.startswith("trialv2:links:"))
 async def trial_connection_file(callback):
