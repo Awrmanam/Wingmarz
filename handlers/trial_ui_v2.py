@@ -342,6 +342,10 @@ async def render_config_result(message, user_id, result, *, edit=False):
 
 @trial_ui_v2_router.callback_query(F.data.startswith("trialv2:links:"))
 async def trial_connection_file(callback):
+    chat = getattr(callback.message, "chat", None)
+    if (str(getattr(chat, "type", "")).lower().split(".")[-1] != "private"
+            or int(getattr(chat, "id", 0)) != int(callback.from_user.id)):
+        return await callback.answer("فایل اتصال فقط در گفتگوی خصوصی قابل دریافت است.", show_alert=True)
     links = await load_connections((callback.data or "").rsplit(":", 1)[-1], callback.from_user.id)
     if not links:
         await callback.answer("لینک منقضی شده یا متعلق به شما نیست.", show_alert=True)
