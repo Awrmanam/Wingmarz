@@ -53,6 +53,8 @@ async def test_trial_delivery_sends_photo_and_owner_only_file(monkeypatch):
     import trial_card
     monkeypatch.setattr(mod, "_template", AsyncMock(return_value="✅ آزمون"))
     monkeypatch.setattr(mod, "format_traffic_size", AsyncMock(return_value="300 MB"))
+    from handlers import home_navigation
+    monkeypatch.setattr(home_navigation, "has_admin_account", AsyncMock(return_value=False))
     monkeypatch.setattr(trial_card, "render_for_bot", AsyncMock(return_value="IMAGE"))
     from aiogram.types import InlineKeyboardButton
     async def stub_button(text, callback_data=None, *, url=None, **kw):
