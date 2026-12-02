@@ -124,3 +124,74 @@ async def card_preview(callback: CallbackQuery):
         await callback.answer()
     except Exception:
         await callback.answer("ساخت تصویر نمونه ناموفق بود؛ وضعیت Pillow و qrcode را بررسی کن.", show_alert=True)
+
+
+
+@trial_card_admin_router.message(Command("triallocks"), F.chat.type == "private")
+async def trial_lock_list(message: Message):
+    if not _ok(message):
+        return
+    from trial_service_quota import pending_reservations
+    import time
+    pending = await pending_reservations()
+    rows = [
+        [InlineKeyboardButton(
+            text=f"کاربر {uid} · سرویس {sid}",
+            callback_data=f"trialcard:unlockcheck:{uid}:{sid}",
+        )] for uid, sid, _ in pending
+    ]
+    rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="trialcard:home")])
+    lines = ["🛡 <b>صدورهای مبهم تست</b>", ""]
+    if pending:
+        for uid, sid, stamp in pending:
+            elapsed = max(0, (int(time.time()) - stamp) // 60)
+            lines.append(f"• {uid} / سرویس {sid} — {elapsed} دقیقه قبل")
+        lines.append("\nهر قفل ممکن است نشان‌دهنده یک اکانت واقعاً صادرشده باشد.")
+    else:
+        lines.append("مورد در انتظار بررسی وجود ندارد.")
+    await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@trial_card_admin_router.callback_query(F.data.startswith("trialcard:unlockcheck:"))
+async def trial_lock_confirm(callback: CallbackQuery):
+    if not _ok(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    try:
+        _, _, uid, sid = (callback.data or "").split(":")
+        uid, sid = int(uid), int(sid)
+        if uid <= 0 or sid <= 0:
+            raise ValueError
+    except (ValueError, TypeError):
+        return await callback.answer("شناسه نامعتبر.", show_alert=True)
+    await callback.message.answer(
+        f"⚠️ کاربر {uid} / سرویس {sid}\n\n"
+        "قبل از آزادکردن، در پنل Rebecca بررسی کن که اکانت تست "
+        "واقعاً ایجاد نشده باشد. آزادکردن اشتباه می‌تواند باعث صدور دوباره شود.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="✅ بررسی کردم؛ حساب ساخته نشده",
+                callback_data=f"trialcard:unlock:{uid}:{sid}", style="danger",
+            )],
+            [InlineKeyboardButton(text="🔙 انصراف", callback_data="trialcard:home")],
+        ]),
+    )
+    await callback.answer()
+
+
+@trial_card_admin_router.callback_query(F.data.startswith("trialcard:unlock:"))
+async def trial_lock_unlock(callback: CallbackQuery):
+    if not _ok(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    try:
+        _, _, uid, sid = (callback.data or "").split(":")
+        uid, sid = int(uid), int(sid)
+        if uid <= 0 or sid <= 0:
+            raise ValueError
+    except (ValueError, TypeError):
+        return await callback.answer("شناسه نامعتبر.", show_alert=True)
+    from trial_service_quota import clear_confirmed_failure
+    if await clear_confirmed_failure(uid, sid):
+        await callback.message.answer("✅ قفل صدور تست آزاد شد.")
+    else:
+        await callback.message.answer("این درخواست دیگر در وضعیت قفل‌شده نیست.")
+    await callback.answer()
