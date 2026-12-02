@@ -81,11 +81,23 @@ def test_reject_unsafe_connection_urls(url):
     assert connection_url(url) is None
 
 
-@pytest.mark.parametrize('links,subscription', [(['vless://one', 'vmess://two'], None), (['https://example.org/extra'], 'https://example.org/sub')])
+@pytest.mark.parametrize('links,subscription', [
+    (['vless://one', 'vmess://two'], None),
+    (['https://example.org/extra'], 'https://example.org/sub'),
+])
 def test_clean_trial_card_never_prints_internal_metadata(links, subscription, isolated, monkeypatch):
+    """New QR delivery has more actions but never leaks raw provider metadata."""
+    import trial_card
     monkeypatch.setattr(trial, '_button', fake_button)
     monkeypatch.setattr(trial, '_template', AsyncMock(return_value='✅ کانفیگ تست آماده است'))
-    message = SimpleNamespace(edit_text=AsyncMock())
+    # Test the text fallback deterministically when Telegram media is unavailable.
+    monkeypatch.setattr(trial_card, 'render_for_bot', AsyncMock(side_effect=RuntimeError('not available')))
+    from handlers import home_navigation
+    monkeypatch.setattr(home_navigation, 'has_admin_account', AsyncMock(return_value=False))
+    message = SimpleNamespace(
+        chat=SimpleNamespace(type='private', id=7), bot=object(),
+        edit_text=AsyncMock(), answer_photo=AsyncMock(), answer=AsyncMock()
+    )
     result = dict(username='test_secret', service_id=344, service_name='Wire', links=links,
                   subscription_url=subscription, expire_at=int(time.time())+3600, traffic_bytes=1024**3)
     run(trial.render_config_result(message, 7, result, edit=True))
@@ -93,12 +105,16 @@ def test_clean_trial_card_never_prints_internal_metadata(links, subscription, is
     for secret in ['test_secret', '344', 'Wire', *links]:
         assert secret not in text
     rows = message.edit_text.call_args.kwargs['reply_markup'].inline_keyboard
-    assert len(rows) == 2
     assert rows[-1][0].callback_data == 'trialv2:root'
+    assert any(button.callback_data == 'support:home' for row in rows for button in row)
+    assert any(button.callback_data == 'public_buy_reseller' for row in rows for button in row)
     if subscription:
-        assert rows[0][0].url == subscription
+        assert any(button.url == subscription for row in rows for button in row)
+        assert any(button.copy_text and button.copy_text.text == subscription
+                   for row in rows for button in row)
     else:
-        assert rows[0][0].callback_data.startswith('trialv2:links:')
+        assert any((button.callback_data or '').startswith('trialv2:links:')
+                   for row in rows for button in row)
 
 
 def test_raw_trial_delivery_is_owner_bound_and_expires(isolated):
