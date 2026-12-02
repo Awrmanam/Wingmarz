@@ -135,28 +135,45 @@ def test_router_registered_before_legacy_start_handlers():
 
 
 @pytest.mark.asyncio
-async def test_reseller_deeplink_preserves_existing_customer_checkout_role(monkeypatch):
-    from handlers import home_navigation
-    from handlers.channel_post_buttons import db
-    plan = SimpleNamespace(
-        id=7, name="نمایندگی آزمایشی", traffic_limit_bytes=None,
-        time_limit_seconds=None, max_users=10, price=100000,
-    )
-    monkeypatch.setattr(db, "get_plans", AsyncMock(return_value=[plan]))
+async def test_reseller_deeplink_uses_canonical_rebecca_purchase_wizard(monkeypatch):
+    from handlers import home_navigation, service_marketplace
+    import config
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "rebecca")
     role = AsyncMock(return_value=True)
+    wizard = AsyncMock()
     monkeypatch.setattr(home_navigation, "has_admin_account", role)
+    monkeypatch.setattr(service_marketplace, "_render_provider_selection", wizard)
+    draft = SimpleNamespace(edit_text=AsyncMock())
     msg = SimpleNamespace(
         text="/start buy_reseller", from_user=SimpleNamespace(id=14),
-        answer=AsyncMock(),
+        answer=AsyncMock(return_value=draft),
     )
     state = SimpleNamespace(clear=AsyncMock())
     await mod.channel_purchase_deeplink(msg, state)
-    markup = msg.answer.await_args.kwargs["reply_markup"]
-    assert markup.inline_keyboard[0][0].callback_data == "admin_order_7"
+    wizard.assert_awaited_once_with(draft, "a")
+    state.clear.assert_awaited_once()
+    assert msg.answer.await_count == 1
+    assert "پلن‌های نمایندگی" not in msg.answer.await_args.args[0]
     role.return_value = False
+    wizard.reset_mock()
     await mod.channel_purchase_deeplink(msg, state)
-    markup = msg.answer.await_args.kwargs["reply_markup"]
-    assert markup.inline_keyboard[0][0].callback_data == "public_order_7"
+    wizard.assert_awaited_once_with(draft, "p")
+
+
+@pytest.mark.asyncio
+async def test_non_rebecca_deeplink_reuses_existing_buy_callback(monkeypatch):
+    from handlers import home_navigation
+    import config
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "marzban")
+    monkeypatch.setattr(home_navigation, "has_admin_account", AsyncMock(return_value=False))
+    draft = SimpleNamespace(edit_text=AsyncMock())
+    msg = SimpleNamespace(
+        text="/start buy_reseller", from_user=SimpleNamespace(id=14),
+        answer=AsyncMock(return_value=draft),
+    )
+    await mod.channel_purchase_deeplink(msg, SimpleNamespace(clear=AsyncMock()))
+    markup = draft.edit_text.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].callback_data == "public_buy_reseller"
 
 
 @pytest.mark.asyncio
