@@ -517,23 +517,23 @@ async def channel_purchase_deeplink(message: Message, state: FSMContext):
         draft = await message.answer("🌐 فروشگاه اکانت Fastly")
         await _home(draft)
         return
-    from utils.notify import format_traffic_size, seconds_to_days
+    # Use the same entry point as the ordinary "خرید پنل نمایندگی"
+    # button. Never dump all active plans into a single Telegram message:
+    # service/provider, purchase method, duration and plan are already handled
+    # by the canonical marketplace and KYC-protected checkout.
     from handlers.home_navigation import has_admin_account
-    # Preserve the existing reseller-vs-new-customer checkout path, including
-    # role-specific payment presentation and KYC guards.
+    import config
     is_reseller = await has_admin_account(int(message.from_user.id))
-    plans = await db.get_plans(only_active=True)
-    if not plans:
-        await message.answer("فعلاً پلن نمایندگی فعالی برای خرید وجود ندارد.")
+    source = "a" if is_reseller else "p"
+    draft = await message.answer("🛒 خرید پنل نمایندگی")
+    if str(config.PANEL_PROVIDER or "").lower() == "rebecca":
+        from handlers.service_marketplace import _render_provider_selection
+        await _render_provider_selection(draft, source)
         return
-    lines = ["🛒 پلن‌های نمایندگی", ""]
-    rows = []
-    for plan in plans:
-        traffic = "نامحدود" if plan.traffic_limit_bytes is None else await format_traffic_size(plan.traffic_limit_bytes)
-        days = "نامحدود" if plan.time_limit_seconds is None else f"{seconds_to_days(plan.time_limit_seconds)} روز"
-        users = "نامحدود" if plan.max_users is None else f"{plan.max_users} کاربر"
-        lines.append(f"• {escape(plan.name)} | {traffic} | {days} | {users} | {plan.price:,} تومان")
-        callback_name = f"admin_order_{plan.id}" if is_reseller else f"public_order_{plan.id}"
-        rows.append([_btn(f"سفارش #{plan.id} - {plan.name}"[:64], callback_name)])
-    rows.append([_btn("🔙 صفحه اصلی", "back_to_admin_main")])
-    await message.answer("\n".join(lines), reply_markup=_kb(rows))
+    # Non-Rebecca installations use their existing legacy purchase callback.
+    # This button delegates to that handler; no duplicate checkout logic.
+    target = "admin_buy_reseller" if is_reseller else "public_buy_reseller"
+    await draft.edit_text(
+        "🛒 برای ورود به بخش خرید نمایندگی، دکمه زیر را انتخاب کن.",
+        reply_markup=_kb([[_btn("🛒 مشاهده پلن‌های نمایندگی", target, "primary")]]),
+    )
