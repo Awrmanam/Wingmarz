@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/trial-cards-buttons-fastly-ux-20261202
+      - feature/fastly-clean-storefront-20261202
   pull_request:
     branches:
       - feature/channel-post-buttons-20261202
