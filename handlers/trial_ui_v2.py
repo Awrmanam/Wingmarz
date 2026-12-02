@@ -322,7 +322,9 @@ async def render_config_result(message, user_id, result, *, edit=False):
     elif not url:
         body += "\n\nلینک اتصال دریافت نشد؛ با پشتیبانی تماس بگیر."
     rows.append([await _button("🎧 پشتیبانی", "support:home")])
-    rows.append([await _button("🛒 خرید سرویس کامل", "public_buy_reseller")])
+    from handlers.home_navigation import has_admin_account
+    purchase = "admin_buy_reseller" if await has_admin_account(int(user_id)) else "public_buy_reseller"
+    rows.append([await _button("🛒 خرید سرویس کامل", purchase)])
     rows.append([await _button("🔙 بازگشت", "trialv2:root")])
     markup = InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -333,7 +335,9 @@ async def render_config_result(message, user_id, result, *, edit=False):
         try:
             from trial_card import render_for_bot
             picture = await render_for_bot(message.bot, result, qr_data, traffic)
-            await message.answer_photo(picture, caption=body[:1024], reply_markup=markup)
+            # Avoid truncating HTML tags in editable caption templates.
+            caption = body if len(body) <= 1024 else "✅ تست رایگان آماده شد. برای اتصال از دکمه‌های زیر استفاده کن."
+            await message.answer_photo(picture, caption=caption, reply_markup=markup)
             if edit:
                 try:
                     await message.edit_text("✅ تست شما در پیام جدید ارسال شد.")
