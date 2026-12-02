@@ -132,3 +132,28 @@ def test_router_registered_before_legacy_start_handlers():
     assert code.index("self.dp.include_router(post_buttons_router)") < code.index(
         "self.dp.include_router(fastly_router)"
     )
+
+
+@pytest.mark.asyncio
+async def test_reseller_deeplink_preserves_existing_customer_checkout_role(monkeypatch):
+    from handlers import home_navigation
+    from handlers.channel_post_buttons import db
+    plan = SimpleNamespace(
+        id=7, name="نمایندگی آزمایشی", traffic_limit_bytes=None,
+        time_limit_seconds=None, max_users=10, price=100000,
+    )
+    monkeypatch.setattr(db, "get_plans", AsyncMock(return_value=[plan]))
+    role = AsyncMock(return_value=True)
+    monkeypatch.setattr(home_navigation, "has_admin_account", role)
+    msg = SimpleNamespace(
+        text="/start buy_reseller", from_user=SimpleNamespace(id=14),
+        answer=AsyncMock(),
+    )
+    state = SimpleNamespace(clear=AsyncMock())
+    await mod.channel_purchase_deeplink(msg, state)
+    markup = msg.answer.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].callback_data == "admin_order_7"
+    role.return_value = False
+    await mod.channel_purchase_deeplink(msg, state)
+    markup = msg.answer.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].callback_data == "public_order_7"
