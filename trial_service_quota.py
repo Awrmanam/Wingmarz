@@ -102,3 +102,36 @@ async def mark_issued(user_id: int, service_id: int, token: str) -> None:
         if cur.rowcount != 1:
             raise OperationsError("تخصیص تست ثبت نشد؛ با پشتیبانی تماس بگیر.")
         await conn.commit()
+
+
+
+async def pending_reservations(limit: int = 15) -> list[tuple[int, int, int]]:
+    """Owner-only diagnostics. Never includes credentials or subscriber URLs."""
+    await operations_service.ensure_schema()
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS trial_service_reservations (
+                user_id INTEGER NOT NULL, service_id INTEGER NOT NULL,
+                reservation_token TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','issued')),
+                created_at INTEGER NOT NULL, PRIMARY KEY(user_id,service_id)
+            )
+        """)
+        async with conn.execute(
+            "SELECT user_id,service_id,created_at FROM trial_service_reservations "
+            "WHERE status='pending' ORDER BY created_at DESC LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        ) as cur:
+            return [(int(u), int(s), int(t)) for u,s,t in await cur.fetchall()]
+
+
+async def clear_confirmed_failure(user_id: int, service_id: int) -> bool:
+    """Manual owner recovery after verifying the provider did NOT issue a user."""
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        cur = await conn.execute(
+            "DELETE FROM trial_service_reservations "
+            "WHERE user_id=? AND service_id=? AND status='pending'",
+            (int(user_id), int(service_id)),
+        )
+        await conn.commit()
+        return cur.rowcount == 1
