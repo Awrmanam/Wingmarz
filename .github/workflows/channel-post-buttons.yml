@@ -1,0 +1,28 @@
+name: Channel Post Buttons Regression
+
+on:
+  push:
+    branches:
+      - feature/channel-post-buttons-20261202
+  pull_request:
+    branches:
+      - release/wingmarz-fastly-on-1c42e1d-20261127
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt pytest
+      - name: Compile edited modules
+        run: python -m compileall -q bot.py cancel_ui.py handlers/channel_post_buttons.py handlers/operations.py tests
+      - name: Regression tests
+        run: python -m pytest -q tests/test_channel_post_buttons.py tests/test_global_cancel_navigation.py tests/test_fastly_navigation.py tests/test_fastly_store.py
+      - name: Check diff formatting
+        run: git diff --check
