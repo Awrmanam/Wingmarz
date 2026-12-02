@@ -157,3 +157,31 @@ async def test_reseller_deeplink_preserves_existing_customer_checkout_role(monke
     await mod.channel_purchase_deeplink(msg, state)
     markup = msg.answer.await_args.kwargs["reply_markup"]
     assert markup.inline_keyboard[0][0].callback_data == "public_order_7"
+
+
+@pytest.mark.asyncio
+async def test_default_post_buttons_include_trial_and_editable_support(monkeypatch):
+    monkeypatch.setattr(mod.db, "get_setting", AsyncMock(
+        return_value="https://t.me/support_example"
+    ))
+    defaults = await mod._default_buttons()
+    assert [item["url"] for item in defaults[:3]] == ["trial","reseller","fastly"]
+    assert defaults[3]["url"] == "https://t.me/support_example"
+    markup = mod._keyboard_for_post(defaults, "armanstore2_panel_bot", columns=2)
+    assert markup.inline_keyboard[0][0].url.endswith("?start=free_trial")
+    assert markup.inline_keyboard[0][0].style == "primary"
+
+
+@pytest.mark.asyncio
+async def test_trial_deeplink_reuses_existing_trial_picker(monkeypatch):
+    from handlers import trial_ui_v2
+    picker = AsyncMock()
+    monkeypatch.setattr(trial_ui_v2, "_render_root", picker)
+    stub = SimpleNamespace()
+    msg = SimpleNamespace(
+        text="/start free_trial", from_user=SimpleNamespace(id=14),
+        answer=AsyncMock(return_value=stub),
+    )
+    state = SimpleNamespace(clear=AsyncMock())
+    await mod.channel_purchase_deeplink(msg, state)
+    picker.assert_awaited_once_with(stub, 14)
