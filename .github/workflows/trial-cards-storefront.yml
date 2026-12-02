@@ -31,4 +31,4 @@ jobs:
       - name: Full existing test suite
         run: timeout 850s python -m pytest -q
       - name: Patch whitespace
-        run: git diff --check
+        run: git show --format= --check HEAD
