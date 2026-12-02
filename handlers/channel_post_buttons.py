@@ -173,17 +173,48 @@ async def post_target(message: Message, state: FSMContext):
         await message.answer(f"⚠️ {escape(str(exc))}")
         return
     previous = []
-    # Some forwarded messages retain URL-only markup; import only safe URL
-    # buttons. Never import callback_data from a different bot.
-    if forwarded and message.reply_markup:
-        for row in message.reply_markup.inline_keyboard:
+    # Telegram forwards URL-only button markup in some cases, but cannot
+    # expose an arbitrary channel message's full existing keyboard by link.
+    # Import URL buttons only; callback buttons from a different bot cannot
+    # be moved safely to this bot.
+    async def import_url_buttons(markup):
+        if not markup:
+            return []
+        found = []
+        for row in markup.inline_keyboard:
             for button in row:
                 if button.url:
                     try:
-                        previous.append({"title": button.text, "url": _validate_url(button.url),
-                                         "style": button.style})
+                        found.append({"title": button.text, "url": _validate_url(button.url),
+                                      "style": button.style})
                     except ValueError:
                         continue
+        return found
+
+    if forwarded:
+        previous = await import_url_buttons(message.reply_markup)
+    if not previous:
+        # A channel link may be all the operator has. Ask Telegram for a
+        # temporary forward; URL-only markup may survive the forwarding step.
+        # Always delete the temporary copy so it does not clutter their chat.
+        temporary = None
+        try:
+            temporary = await message.bot.forward_message(
+                chat_id=message.from_user.id,
+                from_chat_id=chat_id, message_id=post_id,
+                disable_notification=True,
+            )
+            previous = await import_url_buttons(temporary.reply_markup)
+        except Exception:
+            logger.info("Original post markup could not be imported safely")
+        finally:
+            if temporary is not None:
+                try:
+                    await message.bot.delete_message(
+                        chat_id=message.from_user.id, message_id=temporary.message_id
+                    )
+                except Exception:
+                    pass
     await state.update_data(
         chat_id=chat_id, message_id=post_id, buttons=previous,
         columns=1, markup_known=bool(previous),
