@@ -133,7 +133,7 @@ async def _home(message: Message):
     for p in products:
         available = int(p["stock"]) > 0
         caption = (
-            f"{'🟢' if available else '⚪'} {p['title'][:42]} · "
+            f"{'🟢' if available else '⚪'} {p['title'][:28]} · "
             f"{int(p['price_toman']):,} تومان · "
             f"{p['stock'] if available else 'ناموجود'}"
         )
