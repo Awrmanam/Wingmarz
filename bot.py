@@ -22,6 +22,7 @@ from handlers.admin_handlers import admin_router
 from handlers.public_handlers import public_router
 from handlers.fastly_store import fastly_router
 from handlers.channel_post_buttons import post_buttons_router
+from handlers.trial_card_admin import trial_card_admin_router
 from scheduler import init_scheduler
 from style_engine import style_engine
 from premium_ui_service import premium_ui_service
@@ -121,6 +122,8 @@ class MarzbanAdminBot:
         logger.info("=== ROUTER REGISTRATION ORDER (CRITICAL FOR FSM) ===")
         # The isolated Fastly callback/FSM namespace takes priority over generic
         # legacy routes. Existing panel and PAYG handlers remain unchanged.
+        self.dp.include_router(trial_card_admin_router)
+        logger.info("Trial QR card administrator registered")
         self.dp.include_router(post_buttons_router)
         logger.info("Channel post button editor registered")
         self.dp.include_router(fastly_router)
