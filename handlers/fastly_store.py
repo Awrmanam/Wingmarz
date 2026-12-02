@@ -10,7 +10,7 @@ from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, CopyTextButton
 
 import config
 from authorization import is_staff
@@ -129,21 +129,46 @@ async def _home(message: Message):
             [await _button("بازگشت", "back_to_admin_main", "↩️")],
         ]))
         return
-    rows = [
-        [await _button(f"{p['title']} · {p['price_toman']:,} تومان · {p['stock']} عدد",
-                       f"fastly:product:{p['id']}", "📦")]
-        for p in products
-    ]
-    if not rows:
-        rows = [[await _button("سفارش‌های من", "fastly:orders", "🧾")]]
-    else:
-        rows.append([await _button("سفارش‌های من", "fastly:orders", "🧾")])
-    rows.append([await _button("درخواست تعویض", "fastly:claimitems", "🛡")])
-    rows.append([await _button("بازگشت به صفحه اصلی", "back_to_admin_main", "↩️")])
+    rows = []
+    for p in products:
+        available = int(p["stock"]) > 0
+        caption = (
+            f"{'🟢' if available else '⚪'} {p['title'][:42]} · "
+            f"{int(p['price_toman']):,} تومان · "
+            f"{p['stock'] if available else 'ناموجود'}"
+        )
+        rows.append([InlineKeyboardButton(
+            text=caption, callback_data=f"fastly:product:{p['id']}",
+            style="primary" if available else None,
+        )])
+    if not products:
+        rows.append([await _button("🎧 اطلاع از موجودی", "support:home")])
+    rows.extend([
+        [await _button("🧾 سفارش‌های من", "fastly:orders")],
+        [await _button("🛡 درخواست تعویض", "fastly:claimitems")],
+        [await _button("❓ راهنمای خرید Fastly", "fastly:faq")],
+        [await _button("🔙 صفحه اصلی", "back_to_admin_main")],
+    ])
     await message.edit_text(
         await _message("fastly_home"), reply_markup=_kb(rows)
     )
 
+
+@fastly_router.callback_query(F.data == "fastly:faq")
+async def fastly_faq(callback: CallbackQuery):
+    await callback.message.edit_text(
+        "❓ <b>راهنمای خرید اکانت Fastly</b>\n\n"
+        "۱. محصول را انتخاب کن و تعداد را تعیین کن.\n"
+        "۲. قوانین و شرایط ضمانت همان محصول را بررسی کن.\n"
+        "۳. در صورت نیاز احراز هویت را تکمیل کن و رسید بفرست.\n"
+        "۴. پس از تأیید پرداخت، از «سفارش‌های من» حساب را دریافت کن.\n\n"
+        "اگر در ورود به حساب مشکل داشتی، از بخش درخواست تعویض اقدام کن.",
+        reply_markup=_kb([
+            [await _button("🛒 مشاهده محصولات", "fastly:home")],
+            [await _button("🎧 پشتیبانی", "support:home")],
+        ]),
+    )
+    await callback.answer()
 
 @fastly_router.callback_query(F.data == "fastly:home")
 async def home(callback: CallbackQuery, state: FSMContext):
@@ -167,10 +192,17 @@ async def show_product(callback: CallbackQuery, state: FSMContext):
             warranty=(f"{product['warranty_days']} روز / {product['warranty_replacements']} تعویض"
                       if product["warranty_replacements"] else "بدون ضمانت تعویض"),
         )
-        await callback.message.edit_text(text, reply_markup=_kb([
-            [await _button("انتخاب تعداد", f"fastly:qty:{product['id']}", "🛒")],
-            [await _button("بازگشت", "fastly:home", "↩️")],
-        ]))
+        rows = []
+        if int(product["stock"]) > 0:
+            rows.append([InlineKeyboardButton(
+                text="🛒 انتخاب تعداد و خرید",
+                callback_data=f"fastly:qty:{product['id']}", style="success",
+            )])
+        else:
+            text += "\n\n⛔ این محصول فعلاً موجود نیست."
+            rows.append([await _button("🎧 پشتیبانی", "support:home")])
+        rows.append([await _button("🔙 فهرست محصولات", "fastly:home")])
+        await callback.message.edit_text(text, reply_markup=_kb(rows))
     except Exception as exc:
         await callback.answer(_error(exc), show_alert=True)
         return
@@ -185,7 +217,11 @@ async def select_quantity(callback: CallbackQuery):
         return
     allowed = min(product["stock"], product["max_quantity"])
     options = [
-        await _button(f"{n} عدد", f"fastly:choose:{product['id']}:{n}", "📦")
+        InlineKeyboardButton(
+            text=f"{n} عدد · {int(product['price_toman'])*n:,} تومان",
+            callback_data=f"fastly:choose:{product['id']}:{n}",
+            style="primary" if n == 1 else None,
+        )
         for n in range(1, min(allowed, 6)+1)
     ]
     rows = [options[i:i+3] for i in range(0,len(options),3)]
@@ -470,6 +506,25 @@ async def _send_credentials(message:Message,ident:int,buyer:int,*,edit:bool):
                 await message.answer("\n".join(parts[start:start+8]))
         else:
             await message.answer(text)
+        # Native Telegram copy buttons only appear in the buyer's own private
+        # chat. Never store secrets in callback_data or analytics.
+        copy_rows = []
+        for i, row in enumerate(rows[:8], 1):
+            if 1 <= len(row["login"]) <= 256:
+                copy_rows.append([InlineKeyboardButton(
+                    text=f"📋 کپی ایمیل {i}",
+                    copy_text=CopyTextButton(text=row["login"]),
+                )])
+            if 1 <= len(row["password"]) <= 256:
+                copy_rows.append([InlineKeyboardButton(
+                    text=f"🔑 کپی رمز {i}",
+                    copy_text=CopyTextButton(text=row["password"]), style="primary",
+                )])
+        if copy_rows:
+            await message.answer(
+                "برای کپی اطلاعات ورود، دکمه مربوط به هر حساب را بزن:",
+                reply_markup=_kb(copy_rows),
+            )
         await fastly_store.mark_revealed(ident,buyer)
     except Exception:
         logger.warning("Fastly buyer delivery failed, order=%s",ident)
