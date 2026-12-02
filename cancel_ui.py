@@ -77,7 +77,8 @@ async def decorate_cancel(method: Any) -> None:
         # A visible Back action already gives a navigation escape route. Do not
         # add the global Cancel button beside it on every submenu.
         has_back=any(
-            re.search(r"(?:بازگشت|برگشت|\bback\b)",str(b.text or ""),re.IGNORECASE)
+            re.search(r"(?:بازگشت|برگشت|\bback\b|صفحه اصلی)",str(b.text or ""),re.IGNORECASE)
+            or str(b.callback_data or "") in {"back_to_admin_main", "public_back_main", "back_to_main"}
             for row in markup.inline_keyboard for b in row
         )
         for row in markup.inline_keyboard:
