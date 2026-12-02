@@ -116,7 +116,7 @@ def test_config_picker_shows_service_picker_when_no_active_trial(monkeypatch):
 
 
 def test_direct_service_callback_is_idempotent_while_trial_is_active(monkeypatch):
-    """Even an old service-picker message must not create a second Rebecca user."""
+    """Even an old picker message must not issue a second Rebecca trial."""
     active = {
         "subscription_url": "https://live.example/sub",
         "links": [],
@@ -124,8 +124,12 @@ def test_direct_service_callback_is_idempotent_while_trial_is_active(monkeypatch
         "traffic_bytes": 1024,
     }
     monkeypatch.setattr(trial, "_active_config_result", AsyncMock(return_value=active))
+    from trial_service_quota import per_service_enabled
+    import trial_service_quota
+    monkeypatch.setattr(trial_service_quota, "per_service_enabled", AsyncMock(return_value=False))
     render = AsyncMock()
-    lookup = AsyncMock()
+    service = SimpleNamespace(id=5, rebecca_service_id=77)
+    lookup = AsyncMock(return_value=service)
     issue = AsyncMock()
     monkeypatch.setattr(trial, "render_config_result", render)
     monkeypatch.setattr(trial.service_marketplace_service, "get_service_by_catalog_id", lookup)
@@ -134,7 +138,7 @@ def test_direct_service_callback_is_idempotent_while_trial_is_active(monkeypatch
     callback = SimpleNamespace(
         data="trialv2:cfg:5",
         from_user=SimpleNamespace(id=7),
-        message=SimpleNamespace(),
+        message=SimpleNamespace(chat=SimpleNamespace(type="private", id=7)),
         answer=AsyncMock(),
     )
     state = SimpleNamespace(clear=AsyncMock())
@@ -143,10 +147,9 @@ def test_direct_service_callback_is_idempotent_while_trial_is_active(monkeypatch
 
     state.clear.assert_awaited_once()
     render.assert_awaited_once_with(callback.message, 7, active, edit=True)
-    lookup.assert_not_awaited()
+    lookup.assert_awaited_once_with(5)
     issue.assert_not_awaited()
-    callback.answer.assert_awaited_once_with("تست فعال شما")
-
+    callback.answer.assert_awaited_once_with("تست فعال همین سرویس")
 
 def test_trial_service_rows_use_central_panel_name_and_premium_emoji(monkeypatch):
     service = SimpleNamespace(id=3, rebecca_service_id=10, display_name="provider-facing")

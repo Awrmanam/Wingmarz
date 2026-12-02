@@ -69,7 +69,7 @@ async def load_latest_connections(user_id, *, expires_after=None):
     return [str(item) for item in values if str(item).strip()] if isinstance(values, list) else []
 
 
-async def load_active_trial(user_id, *, provider='rebecca'):
+async def load_active_trial(user_id, *, provider='rebecca', service_id=None):
     """Load the latest unexpired config trial owned by ``user_id``.
 
     The authoritative issuance row lives in ``trial_issues``. Only the minimum
@@ -86,10 +86,13 @@ async def load_active_trial(user_id, *, provider='rebecca'):
                        subscription_url,expire_at,created_at
                 FROM trial_issues
                 WHERE user_id=? AND provider=? AND expire_at>?
+                  AND (? IS NULL OR service_id=?)
                 ORDER BY id DESC
                 LIMIT 1
                 ''',
-                (int(user_id), str(provider), now),
+                (int(user_id), str(provider), now,
+                 int(service_id) if service_id is not None else None,
+                 int(service_id) if service_id is not None else None),
             ) as cur:
                 row = await cur.fetchone()
         except aiosqlite.OperationalError:

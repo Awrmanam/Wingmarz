@@ -216,10 +216,21 @@ class ServiceMarketplaceService:
         settings = await operations_service.get_trial_settings()
         if not settings["enabled"]:
             raise OperationsError("تست رایگان کانفیگ فعلاً غیرفعال است.")
-        wait = await operations_service.trial_wait_seconds(int(user_id))
-        if wait > 0:
-            hours = max(1, math.ceil(wait / 3600))
-            raise OperationsError(f"برای دریافت تست بعدی حدود {hours} ساعت صبر کنید.")
+        from trial_service_quota import (
+            per_service_enabled, reserve_service_trial, mark_issued
+        )
+        service_mode = await per_service_enabled()
+        token = None
+        if service_mode:
+            token = await reserve_service_trial(
+                int(user_id), int(service.rebecca_service_id),
+                int(settings["cooldown_seconds"]),
+            )
+        else:
+            wait = await operations_service.trial_wait_seconds(int(user_id))
+            if wait > 0:
+                hours = max(1, math.ceil(wait / 3600))
+                raise OperationsError(f"برای دریافت تست بعدی حدود {hours} ساعت صبر کنید.")
 
         username = self._config_trial_username(int(user_id))
         expire_at = int(time.time()) + int(settings["duration_seconds"])
@@ -267,6 +278,8 @@ class ServiceMarketplaceService:
             subscription_url=subscription_url,
             expire_at=expire_at,
         )
+        if token is not None:
+            await mark_issued(int(user_id), int(service.rebecca_service_id), token)
         return {
             "provider": "rebecca",
             "service_id": int(service.rebecca_service_id),

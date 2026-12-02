@@ -9,7 +9,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, BufferedInputFile
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, BufferedInputFile, CopyTextButton
 from trial_delivery import (
     connection_url,
     save_connections,
@@ -77,7 +77,7 @@ async def _home_callback(user_id: int) -> str:
     return "back_to_admin_main" if await db.is_admin_authorized(int(user_id)) else "public_back_main"
 
 
-async def _active_config_result(user_id: int) -> dict[str, Any] | None:
+async def _active_config_result(user_id: int, service_id: int | None = None) -> dict[str, Any] | None:
     """Rebuild the delivery card for the caller's still-active config trial.
 
     Trial issuance is recorded in ``trial_issues``. Reopening it must never issue
@@ -86,7 +86,7 @@ async def _active_config_result(user_id: int) -> dict[str, Any] | None:
     """
     if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
         return None
-    issue = await load_active_trial(int(user_id), provider="rebecca")
+    issue = await load_active_trial(int(user_id), provider="rebecca", service_id=service_id)
     if not issue:
         return None
     expire_at = int(issue.get("expire_at") or 0)
@@ -189,7 +189,8 @@ async def trial_root(callback: CallbackQuery, state: FSMContext):
 )
 async def trial_config_picker(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    active = await _active_config_result(callback.from_user.id)
+    from trial_service_quota import per_service_enabled
+    active = None if await per_service_enabled() else await _active_config_result(callback.from_user.id)
     if active:
         await render_config_result(callback.message, callback.from_user.id, active, edit=True)
         await callback.answer("تست فعال شما")
@@ -209,12 +210,16 @@ async def trial_panel_picker(callback: CallbackQuery, state: FSMContext):
 
 @trial_ui_v2_router.message(Command("test"))
 async def trial_config_command(message: Message, state: FSMContext):
+    if (str(getattr(message.chat, "type", "")).lower().split(".")[-1] != "private"
+            or int(message.chat.id) != int(message.from_user.id)):
+        return await message.answer("برای دریافت تست به گفتگوی خصوصی ربات برو.")
     await state.clear()
     if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
         from handlers.trial_experience import public_config_trial_command
         await public_config_trial_command(message, state)
         return
-    active = await _active_config_result(message.from_user.id)
+    from trial_service_quota import per_service_enabled
+    active = None if await per_service_enabled() else await _active_config_result(message.from_user.id)
     if active:
         await render_config_result(message, message.from_user.id, active, edit=False)
         return
@@ -250,24 +255,28 @@ def _catalog_id(data: str | None) -> int | None:
 
 @trial_ui_v2_router.callback_query(F.data.startswith("trialv2:cfg:") | F.data.startswith("svcmarket:trialcfg:"))
 async def issue_config_trial(callback: CallbackQuery, state: FSMContext):
+    chat = getattr(callback.message, "chat", None)
+    if (str(getattr(chat, "type", "")).lower().split(".")[-1] != "private"
+            or int(getattr(chat, "id", 0)) != int(callback.from_user.id)):
+        return await callback.answer("تست را فقط در گفتگوی خصوصی ربات دریافت کن.", show_alert=True)
     catalog_id = _catalog_id(callback.data)
     if not catalog_id:
         await callback.answer("نامعتبر", show_alert=True)
         return
 
-    # Idempotency guard: an old/stale service-picker message must never issue a
-    # second config while the same user already owns an active trial. This also
-    # protects us if a legacy callback reaches this handler directly.
+    # Reopening is scoped to the selected service when the optional service
+    # quota is enabled. The default global cooldown behavior is unchanged.
     await state.clear()
-    active = await _active_config_result(callback.from_user.id)
-    if active:
-        await render_config_result(callback.message, callback.from_user.id, active, edit=True)
-        await callback.answer("تست فعال شما")
-        return
-
     service = await service_marketplace_service.get_service_by_catalog_id(catalog_id)
     if not service:
         await callback.answer("این سرویس دیگر فعال نیست.", show_alert=True)
+        return
+    from trial_service_quota import per_service_enabled
+    sid = int(service.rebecca_service_id) if await per_service_enabled() else None
+    active = await _active_config_result(callback.from_user.id, service_id=sid)
+    if active:
+        await render_config_result(callback.message, callback.from_user.id, active, edit=True)
+        await callback.answer("تست فعال همین سرویس")
         return
     try:
         result = await service_marketplace_service.issue_config_trial_for_service(
@@ -283,31 +292,71 @@ async def issue_config_trial(callback: CallbackQuery, state: FSMContext):
 
 
 async def render_config_result(message, user_id, result, *, edit=False):
+    """Deliver one private QR card with the same connection/expiry ledger.
+
+    The photo is optional: failing to render it must never lose the text/link
+    delivery. We never reveal an account in a group or another user's chat.
+    """
+    chat = getattr(message, "chat", None)
+    if str(getattr(chat, "type", "")).lower().split(".")[-1] != "private" or int(getattr(chat, "id", 0)) != int(user_id):
+        await message.answer("برای مشاهده تست، گفتگوی خصوصی ربات را باز کنید.")
+        return
+
     minutes = max(1, math.ceil((int(result["expire_at"]) - time.time()) / 60))
-    body = await _template(
-        "trial_v2_config_success",
-        traffic=await format_traffic_size(int(result["traffic_bytes"])),
-        minutes=minutes,
-    )
+    traffic = await format_traffic_size(int(result["traffic_bytes"]))
+    body = await _template("trial_v2_config_success", traffic=traffic, minutes=minutes)
     rows = []
     url = connection_url(result.get("subscription_url"))
+    links = list(dict.fromkeys(str(x).strip() for x in result.get("links", []) if str(x).strip()))
     if not url:
-        url = next((connection_url(x) for x in result.get("links", []) if connection_url(x)), None)
+        url = next((connection_url(x) for x in links if connection_url(x)), None)
     if url:
-        rows.append([await _button("دریافت لینک اتصال", url=url, icon_key="link", fallback="🔗")])
-    elif result.get("links"):
+        rows.append([await _button("🔗 باز کردن اشتراک", url=url, icon_key="link")])
+        if len(url) <= 256:
+            rows.append([InlineKeyboardButton(
+                text="📋 کپی لینک اشتراک", copy_text=CopyTextButton(text=url), style="primary"
+            )])
+    if links:
         token = await save_connections(user_id, result)
-        rows.append([await _button("دریافت فایل اتصال", f"trialv2:links:{token}", icon_key="link", fallback="🔗")])
-    else:
-        body += "\n\nلینک اتصال دریافت نشد؛ لطفاً با پشتیبانی تماس بگیرید."
-        rows.append([await _button("پشتیبانی", "support:home", fallback="🎧")])
-    rows.append([await _button("بازگشت", "trialv2:root", icon_key="back", fallback="⬅️")])
-    send = message.edit_text if edit else message.answer
-    await send(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        rows.append([await _button("📥 دریافت لیست کانفیگ‌ها", f"trialv2:links:{token}")])
+    elif not url:
+        body += "\n\nلینک اتصال دریافت نشد؛ با پشتیبانی تماس بگیر."
+    rows.append([await _button("🎧 پشتیبانی", "support:home")])
+    from handlers.home_navigation import has_admin_account
+    purchase = "admin_buy_reseller" if await has_admin_account(int(user_id)) else "public_buy_reseller"
+    rows.append([await _button("🛒 خرید سرویس کامل", purchase)])
+    rows.append([await _button("🔙 بازگشت", "trialv2:root")])
+    markup = InlineKeyboardMarkup(inline_keyboard=rows)
 
+    qr_data = url or next((link for link in links if link.startswith(
+        ("vless://", "vmess://", "trojan://", "ss://", "wg://", "wireguard://")
+    )), None)
+    if qr_data:
+        try:
+            from trial_card import render_for_bot
+            picture = await render_for_bot(message.bot, result, qr_data, traffic)
+            # Avoid truncating HTML tags in editable caption templates.
+            caption = body if len(body) <= 1024 else "✅ تست رایگان آماده شد. برای اتصال از دکمه‌های زیر استفاده کن."
+            await message.answer_photo(picture, caption=caption, reply_markup=markup)
+            if edit:
+                try:
+                    await message.edit_text("✅ تست شما در پیام جدید ارسال شد.")
+                except Exception:
+                    pass
+            return
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Trial card rendering failed (text fallback)")
+
+    send = message.edit_text if edit else message.answer
+    await send(body, reply_markup=markup)
 
 @trial_ui_v2_router.callback_query(F.data.startswith("trialv2:links:"))
 async def trial_connection_file(callback):
+    chat = getattr(callback.message, "chat", None)
+    if (str(getattr(chat, "type", "")).lower().split(".")[-1] != "private"
+            or int(getattr(chat, "id", 0)) != int(callback.from_user.id)):
+        return await callback.answer("فایل اتصال فقط در گفتگوی خصوصی قابل دریافت است.", show_alert=True)
     links = await load_connections((callback.data or "").rsplit(":", 1)[-1], callback.from_user.id)
     if not links:
         await callback.answer("لینک منقضی شده یا متعلق به شما نیست.", show_alert=True)

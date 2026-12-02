@@ -32,6 +32,7 @@ class PostButtonStates(StatesGroup):
     target = State()
     title = State()
     url = State()
+    support = State()
 
 
 def _owner(event) -> bool:
@@ -99,6 +100,8 @@ def _keyboard_for_post(buttons, username, columns=1):
             url = f"https://t.me/{username}?start=buy_reseller"
         elif url == "fastly":
             url = f"https://t.me/{username}?start=buy_fastly"
+        elif url == "trial":
+            url = f"https://t.me/{username}?start=free_trial"
         current.append(InlineKeyboardButton(
             text=item["title"], url=url, style=item.get("style") or None
         ))
@@ -110,13 +113,29 @@ def _keyboard_for_post(buttons, username, columns=1):
     return _kb(rows)
 
 
+async def _default_buttons():
+    support = (await db.get_setting("post_buttons_support_url") or "").strip()
+    if not support:
+        support = "https://t.me/armanstore2_support"
+    try:
+        support = _validate_url(support)
+    except ValueError:
+        support = "https://t.me/armanstore2_support"
+    return [
+        {"title": "🧪 دریافت تست رایگان", "url": "trial", "style": "primary"},
+        {"title": "🛒 خرید پنل نمایندگی", "url": "reseller", "style": "success"},
+        {"title": "🌐 خرید اکانت Fastly", "url": "fastly", "style": "primary"},
+        {"title": "🎧 پشتیبانی", "url": support, "style": None},
+    ]
+
+
 async def _editor(message: Message, state: FSMContext, *, edit=False):
     data = await state.get_data()
     buttons = data.get("buttons", [])
     columns = int(data.get("columns", 1))
     lines = ["🔗 مدیریت دکمه‌های پست", "", f"تعداد: {len(buttons)} | چیدمان: {columns} در هر ردیف"]
     for idx, item in enumerate(buttons, 1):
-        dest = {"reseller": "خرید نمایندگی", "fastly": "خرید Fastly"}.get(item["url"], "لینک")
+        dest = {"reseller": "خرید نمایندگی", "fastly": "خرید Fastly", "trial": "تست رایگان"}.get(item["url"], "لینک")
         lines.append(f"{idx}. {escape(item['title'])} — {dest}")
     if not buttons:
         lines.append("هنوز دکمه‌ای اضافه نشده.")
@@ -124,6 +143,8 @@ async def _editor(message: Message, state: FSMContext, *, edit=False):
         lines.append("\n⚠️ دکمه‌های قبلی این پست قابل بازیابی نیستند. ثبت نهایی کل دکمه‌های فعلی را جایگزین می‌کند؛ برای حفظ دکمه میرزا، عنوان و لینک آن را هم اضافه کن.")
     rows = [
         [_btn("➕ افزودن دکمه", "pb:add", "primary")],
+        [_btn("✨ دکمه‌های آماده فروشگاه", "pb:presets", "success")],
+        [_btn("⚙️ تنظیم لینک پشتیبانی", "pb:support")],
         [_btn("↶ حذف آخرین دکمه", "pb:pop"), _btn(f"چیدمان {2 if columns == 1 else 1} ستونه", "pb:columns")],
         [_btn("✅ پیش‌نمایش و ثبت", "pb:confirm", "success")],
         [_btn("🔙 بازگشت", "pb:cancel")],
@@ -216,11 +237,71 @@ async def post_target(message: Message, state: FSMContext):
                 except Exception:
                     pass
     await state.update_data(
-        chat_id=chat_id, message_id=post_id, buttons=previous,
+        chat_id=chat_id, message_id=post_id, buttons=previous or await _default_buttons(),
         columns=1, markup_known=bool(previous),
     )
     await state.set_state(None)
     await _editor(message, state)
+
+
+@post_buttons_router.callback_query(F.data == "pb:presets")
+async def post_presets(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    data = await state.get_data()
+    if not data.get("chat_id"):
+        return await callback.answer("ابتدا پست کانال را انتخاب کن.", show_alert=True)
+    buttons = list(data.get("buttons", []))
+    known = {str(item["url"]) for item in buttons}
+    for button in await _default_buttons():
+        if button["url"] not in known and len(buttons) < MAX_BUTTONS:
+            buttons.append(button)
+            known.add(button["url"])
+    await state.update_data(buttons=buttons)
+    await _editor(callback.message, state, edit=True)
+    await callback.answer("دکمه‌های آماده اضافه شدند")
+
+
+@post_buttons_router.callback_query(F.data == "pb:support")
+async def post_support_start(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    await state.set_state(PostButtonStates.support)
+    await callback.message.answer(
+        "آیدی یا لینک پشتیبانی را بفرست. مثال: @armanstore2_support\n"
+        "از این مقدار برای دکمه‌های آماده بعدی استفاده می‌شود.",
+        reply_markup=_kb([[_btn("🔙 بازگشت", "pb:editor")]]),
+    )
+    await callback.answer()
+
+
+@post_buttons_router.message(PostButtonStates.support, F.chat.type == "private")
+async def post_support_value(message: Message, state: FSMContext):
+    if not _owner(message):
+        return
+    raw = (message.text or "").strip()
+    if raw.startswith("@") and re.fullmatch(r"@[a-zA-Z][a-zA-Z0-9_]{4,31}", raw):
+        raw = f"https://t.me/{raw[1:]}"
+    try:
+        url = _validate_url(raw)
+    except ValueError as exc:
+        return await message.answer(str(exc))
+    previous_support = await db.get_setting("post_buttons_support_url") or "https://t.me/armanstore2_support"
+    if not await db.set_setting("post_buttons_support_url", url):
+        return await message.answer("ثبت لینک پشتیبانی انجام نشد.")
+    data = await state.get_data()
+    buttons = list(data.get("buttons", []))
+    # Replace the old support shortcut if it was one of the default buttons.
+    # Never overwrite arbitrary external/Mirza links.
+    old = previous_support
+    for item in buttons:
+        if item.get("title") == "🎧 پشتیبانی" and item.get("url") == old:
+            item["url"] = url
+    await state.update_data(buttons=buttons)
+    await state.set_state(None)
+    await message.answer("✅ لینک پشتیبانی ذخیره شد.")
+    if data.get("chat_id"):
+        await _editor(message, state)
 
 
 @post_buttons_router.callback_query(F.data == "pb:add")
@@ -253,6 +334,7 @@ async def post_title(message: Message, state: FSMContext):
         reply_markup=_kb([
             [_btn("🛒 خرید نمایندگی", "pb:destination:reseller", "primary")],
             [_btn("🌐 خرید اکانت Fastly", "pb:destination:fastly", "primary")],
+            [_btn("🧪 دریافت تست رایگان", "pb:destination:trial", "primary")],
             [_btn("🔗 لینک دلخواه / میرزا", "pb:destination:external")],
             [_btn("🔙 بازگشت", "pb:editor")],
         ])
@@ -274,7 +356,7 @@ async def post_destination(callback: CallbackQuery, state: FSMContext):
             reply_markup=_kb([[_btn("🔙 بازگشت", "pb:editor")]])
         )
     else:
-        if destination not in ("reseller", "fastly"):
+        if destination not in ("reseller", "fastly", "trial"):
             return await callback.answer("مسیر نامعتبر است.", show_alert=True)
         await state.update_data(pending_url=destination)
         await _style_prompt(callback.message)
@@ -419,12 +501,17 @@ async def post_cancel(callback: CallbackQuery, state: FSMContext):
 
 @post_buttons_router.message(
     F.chat.type == "private",
-    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly)\s*$"),
+    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial)\s*$"),
 )
 async def channel_purchase_deeplink(message: Message, state: FSMContext):
     """Reuse the existing checkout callbacks and the protected Fastly storefront."""
     await state.clear()
     payload = (message.text or "").split()[-1]
+    if payload == "free_trial":
+        from handlers.trial_ui_v2 import _render_root
+        draft = await message.answer("🧪 انتخاب تست رایگان")
+        await _render_root(draft, int(message.from_user.id))
+        return
     if payload == "buy_fastly":
         from handlers.fastly_store import _home
         draft = await message.answer("🌐 فروشگاه اکانت Fastly")
