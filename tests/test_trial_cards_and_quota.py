@@ -54,6 +54,10 @@ async def test_trial_delivery_sends_photo_and_owner_only_file(monkeypatch):
     monkeypatch.setattr(mod, "_template", AsyncMock(return_value="✅ آزمون"))
     monkeypatch.setattr(mod, "format_traffic_size", AsyncMock(return_value="300 MB"))
     monkeypatch.setattr(trial_card, "render_for_bot", AsyncMock(return_value="IMAGE"))
+    from aiogram.types import InlineKeyboardButton
+    async def stub_button(text, callback_data=None, *, url=None, **kw):
+        return InlineKeyboardButton(text=text, callback_data=callback_data, url=url)
+    monkeypatch.setattr(mod, "_button", stub_button)
     msg = SimpleNamespace(
         bot=object(), chat=SimpleNamespace(type="private", id=55),
         answer_photo=AsyncMock(), answer=AsyncMock(), edit_text=AsyncMock(),
