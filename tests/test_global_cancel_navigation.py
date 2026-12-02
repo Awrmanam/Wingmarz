@@ -242,3 +242,19 @@ async def test_link_only_preview_does_not_get_fake_cancel_button(monkeypatch):
     await cancel_ui.decorate_cancel(msg)
     assert len(msg.reply_markup.inline_keyboard)==1
     cancel_ui.style_engine.styled_button.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+async def test_fastly_home_navigation_prevents_injected_cancel(monkeypatch):
+    styled=AsyncMock()
+    monkeypatch.setattr(cancel_ui.style_engine, "styled_button", styled)
+    msg=_method(42,_markup(
+        ("🧾 سفارش‌های من","fastly:orders"),
+        ("🎧 پشتیبانی","support:home"),
+        ("🏠 صفحه اصلی","back_to_admin_main"),
+    ))
+    await cancel_ui.decorate_cancel(msg)
+    callbacks=[b.callback_data for row in msg.reply_markup.inline_keyboard for b in row]
+    assert callbacks==["fastly:orders","support:home","back_to_admin_main"]
+    styled.assert_not_awaited()
