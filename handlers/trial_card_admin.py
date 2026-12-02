@@ -33,6 +33,7 @@ def _kb():
         [InlineKeyboardButton(text="🖼 تنظیم تصویر پس‌زمینه", callback_data="trialcard:upload", style="primary")],
         [InlineKeyboardButton(text="👁 پیش‌نمایش نمونه", callback_data="trialcard:preview")],
         [InlineKeyboardButton(text="🗑 حذف تصویر پس‌زمینه", callback_data="trialcard:clear")],
+        [InlineKeyboardButton(text="🛡 بررسی صدورهای معلق", callback_data="trialcard:pending")],
         [InlineKeyboardButton(text="🔙 بازگشت", callback_data="cc:test")],
     ])
 
@@ -131,6 +132,18 @@ async def card_preview(callback: CallbackQuery):
 async def trial_lock_list(message: Message):
     if not _ok(message):
         return
+    await _show_pending(message)
+
+
+@trial_card_admin_router.callback_query(F.data == "trialcard:pending")
+async def trial_lock_callback(callback: CallbackQuery):
+    if not _ok(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    await _show_pending(callback.message)
+    await callback.answer()
+
+
+async def _show_pending(message: Message):
     from trial_service_quota import pending_reservations
     import time
     pending = await pending_reservations()
