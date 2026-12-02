@@ -229,3 +229,16 @@ def test_bot_registers_outbound_cancel_and_fsm_context():
     assert "FlowCancelContextMiddleware()" in source
     code=open("utils/bold_fix_bot.py",encoding="utf-8").read()
     assert "await decorate_cancel(method)" in code
+
+
+@pytest.mark.asyncio
+async def test_link_only_preview_does_not_get_fake_cancel_button(monkeypatch):
+    msg=_method(42,InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="دریافت نمایندگی",
+                              url="https://t.me/armanstore2_panel_bot?start=buy_reseller",
+                              style="primary")]
+    ]))
+    monkeypatch.setattr(cancel_ui.style_engine, "styled_button", AsyncMock())
+    await cancel_ui.decorate_cancel(msg)
+    assert len(msg.reply_markup.inline_keyboard)==1
+    cancel_ui.style_engine.styled_button.assert_not_awaited()
