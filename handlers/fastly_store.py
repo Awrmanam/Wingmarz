@@ -115,43 +115,77 @@ def _error(exc: Exception) -> str:
     return "عملیات انجام نشد؛ دوباره تلاش کنید یا به پشتیبانی پیام بدهید."
 
 
+def _product_title(title: str) -> str:
+    """Compact customer-facing labels without altering product records."""
+    value = " ".join(str(title or "").split())
+    # Remove repeated store prefixes, not warranty or product identifiers.
+    for prefix in ("اکانت فستلی ", "فستلی اکانت ", "Fastly Account "):
+        if value.casefold().startswith(prefix.casefold()):
+            value = value[len(prefix):]
+            break
+    return value[:33] or "اکانت Fastly"
+
+
+def _catalog_markup(products: list[dict]) -> InlineKeyboardMarkup:
+    """Short, single-line product CTAs. A disabled purchase is never offered."""
+    rows = []
+    for product in products:
+        stock = int(product["stock"])
+        name = _product_title(product["title"])
+        # The price and exact stock live in the readable product detail, not
+        # inside a crowded Telegram inline button.
+        label = f"{'🔵' if stock > 0 else '⛔'} {name}"
+        rows.append([InlineKeyboardButton(
+            text=label,
+            callback_data=f"fastly:product:{int(product['id'])}",
+            style="primary" if stock > 0 else None,
+        )])
+    rows.extend([
+        [
+            InlineKeyboardButton(text="🧾 سفارش‌های من", callback_data="fastly:orders"),
+            InlineKeyboardButton(text="🛡 درخواست تعویض", callback_data="fastly:claimitems"),
+        ],
+        [
+            InlineKeyboardButton(text="❔ راهنمای خرید", callback_data="fastly:faq"),
+            InlineKeyboardButton(text="🎧 پشتیبانی", callback_data="support:home"),
+        ],
+        [InlineKeyboardButton(text="🏠 صفحه اصلی", callback_data="back_to_admin_main")],
+    ])
+    return _kb(rows)
+
+
 async def _home(message: Message):
     if not fastly_store.is_enabled():
-        await message.edit_text("فروشگاه اکانت‌ها فعلاً غیرفعال است.", reply_markup=_kb([
-            [await _button("بازگشت", "back_to_admin_main", "↩️")],
-        ]))
+        await message.edit_text(
+            "فروشگاه Fastly در حال حاضر غیرفعال است.",
+            reply_markup=_kb([[
+                InlineKeyboardButton(text="🏠 صفحه اصلی", callback_data="back_to_admin_main"),
+            ]]),
+        )
         return
     try:
         fastly_store._cipher()
         products = await fastly_store.products()
     except Exception as exc:
-        await message.edit_text(_error(exc), reply_markup=_kb([
-            [await _button("بازگشت", "back_to_admin_main", "↩️")],
-        ]))
-        return
-    rows = []
-    for p in products:
-        available = int(p["stock"]) > 0
-        caption = (
-            f"{'🟢' if available else '⚪'} {p['title'][:28]} · "
-            f"{int(p['price_toman']):,} تومان · "
-            f"{p['stock'] if available else 'ناموجود'}"
+        await message.edit_text(
+            _error(exc),
+            reply_markup=_kb([[
+                InlineKeyboardButton(text="🏠 صفحه اصلی", callback_data="back_to_admin_main"),
+            ]]),
         )
-        rows.append([InlineKeyboardButton(
-            text=caption, callback_data=f"fastly:product:{p['id']}",
-            style="primary" if available else None,
-        )])
-    if not products:
-        rows.append([await _button("🎧 اطلاع از موجودی", "support:home")])
-    rows.extend([
-        [await _button("🧾 سفارش‌های من", "fastly:orders")],
-        [await _button("🛡 درخواست تعویض", "fastly:claimitems")],
-        [await _button("❓ راهنمای خرید Fastly", "fastly:faq")],
-        [await _button("🔙 صفحه اصلی", "back_to_admin_main")],
-    ])
-    await message.edit_text(
-        await _message("fastly_home"), reply_markup=_kb(rows)
+        return
+    available = sum(int(product["stock"]) > 0 for product in products)
+    status = (
+        f"{available} مدل آماده خرید"
+        if available else "در حال حاضر موجودی آماده خرید نداریم"
     )
+    text = (
+        "🛍 <b>فروشگاه Fastly</b>\n\n"
+        "مدل موردنظر را انتخاب کن.\n"
+        "قیمت و جزئیات هر مدل در صفحه بعد نمایش داده می‌شود.\n\n"
+        f"<b>{status}</b>"
+    )
+    await message.edit_text(text, reply_markup=_catalog_markup(products))
 
 
 @fastly_router.callback_query(F.data == "fastly:faq")
@@ -164,8 +198,8 @@ async def fastly_faq(callback: CallbackQuery):
         "۴. پس از تأیید پرداخت، از «سفارش‌های من» حساب را دریافت کن.\n\n"
         "اگر در ورود به حساب مشکل داشتی، از بخش درخواست تعویض اقدام کن.",
         reply_markup=_kb([
-            [await _button("🛒 مشاهده محصولات", "fastly:home")],
-            [await _button("🎧 پشتیبانی", "support:home")],
+            [InlineKeyboardButton(text="🛒 فروشگاه", callback_data="fastly:home"),
+             InlineKeyboardButton(text="🎧 پشتیبانی", callback_data="support:home")],
         ]),
     )
     await callback.answer()
@@ -196,12 +230,14 @@ async def show_product(callback: CallbackQuery, state: FSMContext):
         if int(product["stock"]) > 0:
             rows.append([InlineKeyboardButton(
                 text="🛒 انتخاب تعداد و خرید",
-                callback_data=f"fastly:qty:{product['id']}", style="success",
+                callback_data=f"fastly:qty:{product['id']}",
+                style="success",
             )])
         else:
-            text += "\n\n⛔ این محصول فعلاً موجود نیست."
-            rows.append([await _button("🎧 پشتیبانی", "support:home")])
-        rows.append([await _button("🔙 فهرست محصولات", "fastly:home")])
+            text += "\n\n⛔ فعلاً ناموجود"
+        rows.append([InlineKeyboardButton(
+            text="🔙 بازگشت به فروشگاه", callback_data="fastly:home",
+        )])
         await callback.message.edit_text(text, reply_markup=_kb(rows))
     except Exception as exc:
         await callback.answer(_error(exc), show_alert=True)
@@ -218,7 +254,7 @@ async def select_quantity(callback: CallbackQuery):
     allowed = min(product["stock"], product["max_quantity"])
     options = [
         InlineKeyboardButton(
-            text=f"{n} عدد · {int(product['price_toman'])*n:,} تومان",
+            text=f"{n} عدد",
             callback_data=f"fastly:choose:{product['id']}:{n}",
             style="primary" if n == 1 else None,
         )
@@ -226,11 +262,18 @@ async def select_quantity(callback: CallbackQuery):
     ]
     rows = [options[i:i+3] for i in range(0,len(options),3)]
     if allowed > 6:
-        rows.append([await _button("تعداد دلخواه", f"fastly:qtycustom:{product['id']}", "✏️")])
-    rows.append([await _button("بازگشت", f"fastly:product:{product['id']}", "↩️")])
+        rows.append([InlineKeyboardButton(
+            text="✏️ تعداد دلخواه",
+            callback_data=f"fastly:qtycustom:{product['id']}",
+        )])
+    rows.append([InlineKeyboardButton(
+        text="🔙 بازگشت", callback_data=f"fastly:product:{product['id']}",
+    )])
     await callback.message.edit_text(
-        f"<b>{escape(product['title'])}</b>\n"
-        f"موجودی: {product['stock']} عدد\nچند اکانت می‌خواهید؟",
+        f"🛒 <b>{escape(product['title'])}</b>\n\n"
+        f"قیمت هر اکانت: <b>{int(product['price_toman']):,} تومان</b>\n"
+        f"موجودی: <b>{int(product['stock'])} عدد</b>\n\n"
+        "تعداد موردنظر را انتخاب کن؛ مبلغ نهایی در مرحله بعد نمایش داده می‌شود.",
         reply_markup=_kb(rows),
     )
     await callback.answer()
