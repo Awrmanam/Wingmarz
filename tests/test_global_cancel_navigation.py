@@ -27,7 +27,7 @@ def _method(chat_id, markup, text="انتخاب کنید"):
 
 
 @pytest.mark.asyncio
-async def test_private_menus_get_one_premium_cancel_without_mutating_callbacks(monkeypatch):
+async def test_back_button_suppresses_redundant_global_cancel(monkeypatch):
     styled=AsyncMock(side_effect=lambda text, **kwargs: InlineKeyboardButton(
         text="❌ "+text,callback_data=kwargs["callback_data"]))
     monkeypatch.setattr(cancel_ui.style_engine,"styled_button",styled)
@@ -35,9 +35,28 @@ async def test_private_menus_get_one_premium_cancel_without_mutating_callbacks(m
     await cancel_ui.decorate_cancel(msg)
     await cancel_ui.decorate_cancel(msg)
     callbacks=[b.callback_data for row in msg.reply_markup.inline_keyboard for b in row]
-    assert callbacks==["wallet:accounts","wallet:reports","ui:cancel"]
+    assert callbacks==["wallet:accounts","wallet:reports"]
+    styled.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_private_menu_without_back_gets_exactly_one_cancel(monkeypatch):
+    styled=AsyncMock(side_effect=lambda text, **kwargs: InlineKeyboardButton(
+        text="❌ "+text,callback_data=kwargs["callback_data"]))
+    monkeypatch.setattr(cancel_ui.style_engine,"styled_button",styled)
+    msg=_method(42,_markup(("📊 گزارش","wallet:reports")))
+    await cancel_ui.decorate_cancel(msg)
+    await cancel_ui.decorate_cancel(msg)
+    callbacks=[b.callback_data for row in msg.reply_markup.inline_keyboard for b in row]
+    assert callbacks==["wallet:reports","ui:cancel"]
     styled.assert_awaited_once()
-    assert styled.await_args.kwargs["icon_key"]=="cancel"
+
+
+@pytest.mark.asyncio
+async def test_existing_generic_cancel_removed_when_back_already_exists(monkeypatch):
+    msg=_method(42,_markup(("🔙 بازگشت","wallet:accounts"),("❌ لغو","ui:cancel")))
+    await cancel_ui.decorate_cancel(msg)
+    assert [[b.callback_data for b in row] for row in msg.reply_markup.inline_keyboard]==[["wallet:accounts"]]
 
 
 @pytest.mark.asyncio
@@ -210,3 +229,16 @@ def test_bot_registers_outbound_cancel_and_fsm_context():
     assert "FlowCancelContextMiddleware()" in source
     code=open("utils/bold_fix_bot.py",encoding="utf-8").read()
     assert "await decorate_cancel(method)" in code
+
+
+@pytest.mark.asyncio
+async def test_link_only_preview_does_not_get_fake_cancel_button(monkeypatch):
+    msg=_method(42,InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="دریافت نمایندگی",
+                              url="https://t.me/armanstore2_panel_bot?start=buy_reseller",
+                              style="primary")]
+    ]))
+    monkeypatch.setattr(cancel_ui.style_engine, "styled_button", AsyncMock())
+    await cancel_ui.decorate_cancel(msg)
+    assert len(msg.reply_markup.inline_keyboard)==1
+    cancel_ui.style_engine.styled_button.assert_not_awaited()

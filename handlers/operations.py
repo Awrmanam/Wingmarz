@@ -104,6 +104,7 @@ HUB_MENUS = {
             ("sudo_menu_backup", "بکاپ و ریستور", "tools", "🗄"),
             ("sudo_menu_cleanup", "پاکسازی و نگهداری", "tools", "🧹"),
             ("ops:ui:home", "مرکز یکپارچه متن، دکمه و ایموجی", "style", "🎨"),
+            ("pb:home", "دکمه‌های پست کانال", "style", "🔗"),
         ),
     },
 }
