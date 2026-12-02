@@ -68,7 +68,7 @@ async def decorate_cancel(method: Any) -> None:
         # Do not add a private-chat Cancel button to URL-only previews.
         # They are examples of the exact keyboard that will appear in channel.
         buttons=[b for row in markup.inline_keyboard for b in row]
-        if buttons and all(bool(b.url) for b in buttons):
+        if buttons and all(bool(b.url) or bool(getattr(b, 'copy_text', None)) for b in buttons):
             return
         if _is_home(markup):
             return
