@@ -27,7 +27,7 @@ jobs:
       - name: Compile sources
         run: python -m compileall -q bot.py handlers trial_card.py trial_service_quota.py trial_delivery.py fastly_store_service.py tests
       - name: New feature and legacy regression tests
-        run: python -m pytest -q tests/test_trial_cards_and_quota.py tests/test_channel_post_buttons.py tests/test_global_cancel_navigation.py tests/test_fastly_store.py tests/test_fastly_navigation.py
+        run: python -m pytest -q tests/test_trial_cards_and_quota.py tests/test_channel_post_buttons.py tests/test_global_cancel_navigation.py tests/test_fastly_store.py tests/test_fastly_navigation.py tests/test_fastly_customer_ux.py
       - name: Full existing test suite
         run: timeout 850s python -m pytest -q
       - name: Patch whitespace
