@@ -225,7 +225,7 @@ class BroadcastOutbox:
                     "delivered_at=?,lease_token=NULL,lease_until=0,last_error=NULL "
                     "WHERE job_id=? AND recipient_telegram_id=? "
                     "AND state='sending' AND lease_token=?",
-                    (1 if permanent else 0,instant,int(job_id),int(recipient_id),token),
+                    (instant,int(job_id),int(recipient_id),token),
                 )
             else:
                 await conn.execute(
@@ -236,7 +236,7 @@ class BroadcastOutbox:
                     "lease_token=NULL,lease_until=0,last_error='Telegram delivery failed' "
                     "WHERE job_id=? AND recipient_telegram_id=? "
                     "AND state='sending' AND lease_token=?",
-                    (instant,int(job_id),int(recipient_id),token),
+                    (1 if permanent else 0,instant,int(job_id),int(recipient_id),token),
                 )
             # Completed means all receipts have reached a terminal state,
             # whether successful or failed. The summary exposes both counts.
