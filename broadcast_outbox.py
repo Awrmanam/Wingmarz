@@ -35,7 +35,7 @@ class BroadcastOutbox:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     request_key TEXT NOT NULL UNIQUE,
                     creator_telegram_id INTEGER NOT NULL,
-                    audience TEXT NOT NULL CHECK(audience IN ('all','active','users')),
+                    audience TEXT NOT NULL CHECK(audience IN ('all','active')),
                     text TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'running'
                         CHECK(status IN ('running','paused','completed')),
@@ -64,6 +64,8 @@ class BroadcastOutbox:
             # Add optional image fields without deleting queued campaigns.
             async with conn.execute("PRAGMA table_info(broadcast_jobs)") as cur:
                 columns = {str(r[1]) for r in await cur.fetchall()}
+            if "audience_scope" not in columns:
+                await conn.execute("ALTER TABLE broadcast_jobs ADD COLUMN audience_scope TEXT")
             if "media_type" not in columns:
                 await conn.execute("ALTER TABLE broadcast_jobs ADD COLUMN media_type TEXT")
             if "media_file_id" not in columns:
@@ -108,9 +110,12 @@ class BroadcastOutbox:
                 return int(old[0])
             cur = await conn.execute(
                 "INSERT INTO broadcast_jobs(request_key,creator_telegram_id,"
-                "audience,text,status,created_at,updated_at,media_type,media_file_id) "
-                "VALUES(?,?,?,?,'running',?,?,?,?)",
-                (key,int(actor_id),audience,message,instant,instant,media_type,media_file_id),
+                "audience,text,status,created_at,updated_at,"
+                "audience_scope,media_type,media_file_id) "
+                "VALUES(?,?,?,?,'running',?,?,?,?,?)",
+                (key,int(actor_id),"all" if audience=="users" else audience,
+                 message,instant,instant,
+                 "users" if audience=="users" else None,media_type,media_file_id),
             )
             job_id = int(cur.lastrowid)
             await conn.executemany(
@@ -126,7 +131,8 @@ class BroadcastOutbox:
         async with aiosqlite.connect(self.db_path) as conn:
             conn.row_factory = aiosqlite.Row
             async with conn.execute(
-                "SELECT j.id,j.creator_telegram_id,j.audience,j.status,"
+                "SELECT j.id,j.creator_telegram_id,"
+                "COALESCE(j.audience_scope,j.audience) AS audience,j.status,"
                 "j.created_at,j.updated_at,"
                 "COUNT(d.recipient_telegram_id) AS total,"
                 "SUM(CASE WHEN d.state='sent' THEN 1 ELSE 0 END) AS sent,"
@@ -174,7 +180,8 @@ class BroadcastOutbox:
             await conn.execute("BEGIN IMMEDIATE")
             async with conn.execute(
                 "SELECT d.job_id,d.recipient_telegram_id,j.text,"
-                "j.audience,j.media_type,j.media_file_id "
+                "COALESCE(j.audience_scope,j.audience) AS audience,"
+                "j.media_type,j.media_file_id "
                 "FROM broadcast_deliveries d "
                 "JOIN broadcast_jobs j ON j.id=d.job_id "
                 "WHERE j.status='running' AND d.retry_at<=? "
