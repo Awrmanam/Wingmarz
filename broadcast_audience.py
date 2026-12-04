@@ -31,6 +31,7 @@ LEGACY_USER_COLUMNS: tuple[tuple[str, str], ...] = (
     ("user_trust", "user_id"),
     ("wallets", "user_id"),
     ("payg_accounts", "user_id"),
+    ("payg_topups", "user_id"),
 )
 MAX_TELEGRAM_ID = (1 << 52) - 1
 
@@ -121,12 +122,14 @@ class BroadcastAudience:
                 row = await cur.fetchone()
         return row is None or (not bool(row[0]) and not bool(row[1]))
 
-    async def recipient_ids(self) -> list[int]:
+    async def recipient_ids(self, segment: str = "all") -> list[int]:
         """Union existing customer identity records with private-chat contacts.
 
         Anonymous visitors from before this feature who never purchased and
         were not stored anywhere cannot be recovered retroactively.
         """
+        if segment not in {"all", "nonbuyers", "buyers"}:
+            raise ValueError("Invalid audience segment")
         await self.ensure_schema()
         async with aiosqlite.connect(self.path, timeout=20) as conn:
             async with conn.execute(
@@ -151,7 +154,44 @@ class BroadcastAudience:
                 "ORDER BY c.uid"
             )
             async with conn.execute(query, (MAX_TELEGRAM_ID,)) as cur:
-                return [int(row[0]) for row in await cur.fetchall()]
+                ids = [int(row[0]) for row in await cur.fetchall()]
+            if segment == "all":
+                return ids
+            # Conservatively treat existing reseller panel holders as buyers,
+            # even if their historical receipt predates the local orders ledger.
+            # This avoids sending a misleading 'first purchase' offer to them.
+            purchase_sources = (
+                ("admins", "user_id", None, None),
+                ("orders", "user_id", "status", ("approved", "completed")),
+                ("fastly_orders", "buyer_id", "state", ("allocated",)),
+                ("payg_topups", "user_id", "status", ("approved", "completed")),
+                ("payg_accounts", "user_id", None, None),
+            )
+            purchasers: set[int] = set()
+            for table, field, status_field, paid_statuses in purchase_sources:
+                if table not in tables:
+                    continue
+                async with conn.execute(f"PRAGMA table_info({table})") as cur:
+                    columns = {str(row[1]) for row in await cur.fetchall()}
+                if field not in columns or (status_field and status_field not in columns):
+                    continue
+                if paid_statuses:
+                    marks = ",".join("?" for _ in paid_statuses)
+                    paid_query = (
+                        f"SELECT DISTINCT {field} FROM {table} "
+                        f"WHERE {status_field} IN ({marks})"
+                    )
+                    params = paid_statuses
+                else:
+                    paid_query = f"SELECT DISTINCT {field} FROM {table}"
+                    params = ()
+                async with conn.execute(paid_query, params) as cur:
+                    purchasers.update(int(row[0]) for row in await cur.fetchall()
+                                      if row[0] is not None)
+            if segment == "buyers":
+                return [uid for uid in ids if uid in purchasers]
+            return [uid for uid in ids
+                    if uid not in purchasers and uid not in config.SUDO_ADMINS]
 
 
 broadcast_audience = BroadcastAudience()

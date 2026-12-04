@@ -160,7 +160,8 @@ async def test_broadcast_all_users_handler_snapshots_full_registry(monkeypatch):
     await handler.broadcast_receive_text(message, state)
     audience_ids.assert_awaited_once()
     state.update_data.assert_awaited_once_with(
-        broadcast_text="پیام ویژه", broadcast_media_file_id=None
+        broadcast_text="پیام ویژه", broadcast_media_file_id=None,
+        broadcast_forward_chat_id=None, broadcast_forward_message_id=None,
     )
     reply = message.answer.await_args.kwargs["reply_markup"]
     assert reply.inline_keyboard[0][0].callback_data == "broadcast_confirm"

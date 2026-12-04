@@ -884,9 +884,11 @@ async def sudo_menu_settings(callback: CallbackQuery):
 
 async def _broadcast_recipients(target: str) -> list[int]:
     """Take a snapshot of known contacts at confirmation time."""
-    if target == "users":
+    if target in {"users","nonbuyers"}:
         from broadcast_audience import broadcast_audience
-        return await broadcast_audience.recipient_ids()
+        return await broadcast_audience.recipient_ids(
+            "nonbuyers" if target=="nonbuyers" else "all"
+        )
     if target in {"all", "active"}:
         return await db.get_distinct_admin_user_ids(only_active=target == "active")
     raise BroadcastError("نوع مخاطب نامعتبر است.")
@@ -894,6 +896,7 @@ async def _broadcast_recipients(target: str) -> list[int]:
 
 _BROADCAST_AUDIENCE_NAMES = {
     "users": "تمام کاربران ربات",
+    "nonbuyers": "کاربران بدون خرید تأییدشده",
     "all": "تمام نمایندگان (دارای پنل)",
     "active": "نمایندگان دارای پنل فعال",
 }
@@ -910,6 +913,10 @@ async def sudo_menu_broadcast(callback: CallbackQuery, state: FSMContext):
             style="primary",
         )],
         [InlineKeyboardButton(
+            text="🎯 کاربران بدون خرید", callback_data="broadcast_nonbuyers",
+            style="success",
+        )],
+        [InlineKeyboardButton(
             text="🧩 همه نمایندگان", callback_data="broadcast_all",
         ), InlineKeyboardButton(
             text="✅ نمایندگان فعال", callback_data="broadcast_active",
@@ -923,7 +930,7 @@ async def sudo_menu_broadcast(callback: CallbackQuery, state: FSMContext):
     ])
     await callback.message.edit_text(
         "📣 <b>ارسال همگانی</b>\n\n"
-        "مخاطبان را انتخاب کن. می‌توانی متن یا عکس با توضیح ارسال کنی.\n"
+        "مخاطبان را انتخاب کن. می‌توانی متن، عکس یا پست فورواردشده بفرستی.\n"
         "قبل از شروع، تعداد گیرنده‌ها و پیش‌نمایش نشان داده می‌شود.\n"
         "ارسال در صف ثبت می‌شود و امکان توقف/ادامه دارد.",
         reply_markup=kb,
@@ -938,9 +945,10 @@ async def _broadcast_choose_audience(callback: CallbackQuery, state: FSMContext,
     await state.set_state(BroadcastStates.waiting_for_text)
     await callback.message.edit_text(
         f"✍️ <b>{_BROADCAST_AUDIENCE_NAMES[target]}</b>\n\n"
-        "متن پیام یا عکس همراه با توضیح را ارسال کن.\n"
+        "متن، عکس با توضیح یا یک پیام فورواردشده را ارسال کن.\n"
         "• متن: حداکثر ۳۵۰۰ کاراکتر\n"
-        "• توضیح عکس: حداکثر ۱۰۲۴ کاراکتر\n\n"
+        "• توضیح عکس: حداکثر ۱۰۲۴ کاراکتر\n"
+        "• فوروارد: یک پست را از کانال به همین گفتگو فوروارد کن\n\n"
         "ارسال فقط پس از پیش‌نمایش و تأیید نهایی شروع می‌شود.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="🔙 بازگشت", callback_data="sudo_menu_broadcast"),
@@ -954,6 +962,11 @@ async def broadcast_users_selected(callback: CallbackQuery, state: FSMContext):
     await _broadcast_choose_audience(callback, state, "users")
 
 
+@sudo_router.callback_query(F.data == "broadcast_nonbuyers")
+async def broadcast_nonbuyers_selected(callback: CallbackQuery, state: FSMContext):
+    await _broadcast_choose_audience(callback, state, "nonbuyers")
+
+
 @sudo_router.callback_query(F.data == "broadcast_all")
 async def broadcast_all_selected(callback: CallbackQuery, state: FSMContext):
     await _broadcast_choose_audience(callback, state, "all")
@@ -964,7 +977,7 @@ async def broadcast_active_selected(callback: CallbackQuery, state: FSMContext):
     await _broadcast_choose_audience(callback, state, "active")
 
 
-@sudo_router.message(BroadcastStates.waiting_for_text, F.text | F.photo)
+@sudo_router.message(BroadcastStates.waiting_for_text)
 async def broadcast_receive_text(message: Message, state: FSMContext):
     if message.from_user.id not in config.SUDO_ADMINS:
         return
@@ -974,15 +987,31 @@ async def broadcast_receive_text(message: Message, state: FSMContext):
         await message.answer("مخاطب مشخص نیست؛ از منوی ارسال همگانی دوباره انتخاب کن.")
         return
 
-    photo_id = str(message.photo[-1].file_id) if message.photo else None
-    content = (message.caption if photo_id else message.text) or ""
-    content = content.strip()
-    if (photo_id and len(content) > 1024
+    forward = bool(getattr(message, "forward_origin", None))
+    photo_id = str(message.photo[-1].file_id) if getattr(message, "photo", None) else None
+    content = "" if forward else ((message.caption if photo_id else message.text) or "").strip()
+    if forward:
+        if bool(getattr(message, "has_protected_content", False)):
+            return await message.answer("❌ این پیام قابل فوروارد نیست (محتوای محافظت‌شده).")
+        try:
+            # Test the Bot API's real forward permission before queueing
+            # thousands of messages that Telegram may reject.
+            await message.bot.forward_message(
+                chat_id=int(message.chat.id),
+                from_chat_id=int(message.chat.id),
+                message_id=int(message.message_id),
+            )
+        except Exception:
+            return await message.answer(
+                "❌ امکان فوروارد این پست وجود ندارد. "
+                "یک پست قابل فوروارد انتخاب کن یا آن را به‌صورت متن/عکس بفرست."
+            )
+    elif (photo_id and len(content) > 1024
             or not photo_id and not 1 <= len(content) <= 3500):
-        await message.answer(
-            "❌ حداکثر طول متن ۳۵۰۰ و توضیح عکس ۱۰۲۴ کاراکتر است."
+        return await message.answer(
+            "❌ متن باید ۱ تا ۳۵۰۰ و کپشن عکس حداکثر ۱۰۲۴ کاراکتر باشد. "
+            "برای فوروارد، پیام کانال را مستقیم فوروارد کن."
         )
-        return
     try:
         recipients = await _broadcast_recipients(target)
     except Exception:
@@ -997,21 +1026,25 @@ async def broadcast_receive_text(message: Message, state: FSMContext):
 
     await state.update_data(
         broadcast_text=content,
-        broadcast_media_file_id=photo_id,
+        broadcast_media_file_id=None if forward else photo_id,
+        broadcast_forward_chat_id=int(message.chat.id) if forward else None,
+        broadcast_forward_message_id=int(message.message_id) if forward else None,
     )
-    if photo_id:
+    if photo_id and not forward:
         await message.answer_photo(
             photo=photo_id, caption=content or "🖼 تصویر ارسال همگانی",
             parse_mode=None,
         )
     preview = (
         "📣 <b>پیش‌نمایش نهایی</b>\n\n"
-        + (escape(content) if not photo_id else "🖼 تصویر و متن بالا")
+        + ("🔁 پست فورواردشده بالا" if forward else (
+            escape(content) if not photo_id else "🖼 تصویر و متن بالا"
+        ))
         + "\n\n"
         + f"👥 مخاطبان: <b>{len(recipients)}</b>\n"
         + f"گروه: <b>{_BROADCAST_AUDIENCE_NAMES[target]}</b>\n\n"
         + ("مخاطبانی که تبلیغات را غیرفعال کرده‌اند، حذف شده‌اند.\n\n"
-           if target == "users" else "")
+           if target in {"users","nonbuyers"} else "")
         + "فقط با دکمه زیر ارسال آغاز می‌شود."
     )
     await message.answer(preview, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -1033,10 +1066,12 @@ async def broadcast_confirm(callback: CallbackQuery, state: FSMContext):
     content = str((data or {}).get("broadcast_text") or "").strip()
     target = (data or {}).get("broadcast_target","all")
     photo_id = str((data or {}).get("broadcast_media_file_id") or "").strip() or None
+    forward_chat = (data or {}).get("broadcast_forward_chat_id")
+    forward_message = (data or {}).get("broadcast_forward_message_id")
     if target not in _BROADCAST_AUDIENCE_NAMES:
         return await callback.answer("نوع گیرنده نامعتبر است.", show_alert=True)
-    if not content and not photo_id:
-        return await callback.answer("متن یا عکس یافت نشد.", show_alert=True)
+    if not content and not photo_id and not (forward_chat and forward_message):
+        return await callback.answer("متن، عکس یا فوروارد یافت نشد.", show_alert=True)
     try:
         recipients = await _broadcast_recipients(target)
         request_key = (
@@ -1049,8 +1084,12 @@ async def broadcast_confirm(callback: CallbackQuery, state: FSMContext):
             audience=target,
             text=content,
             recipient_ids=list(recipients),
-            media_type="photo" if photo_id else None,
+            media_type="forward" if forward_chat and forward_message else (
+                "photo" if photo_id else None
+            ),
             media_file_id=photo_id,
+            forward_chat_id=int(forward_chat) if forward_chat else None,
+            forward_message_id=int(forward_message) if forward_message else None,
         )
     except BroadcastError as exc:
         return await callback.answer(str(exc)[:180],show_alert=True)
