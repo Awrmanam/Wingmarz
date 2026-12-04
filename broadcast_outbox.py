@@ -70,21 +70,33 @@ class BroadcastOutbox:
                 await conn.execute("ALTER TABLE broadcast_jobs ADD COLUMN media_type TEXT")
             if "media_file_id" not in columns:
                 await conn.execute("ALTER TABLE broadcast_jobs ADD COLUMN media_file_id TEXT")
+            if "forward_chat_id" not in columns:
+                await conn.execute("ALTER TABLE broadcast_jobs ADD COLUMN forward_chat_id INTEGER")
+            if "forward_message_id" not in columns:
+                await conn.execute("ALTER TABLE broadcast_jobs ADD COLUMN forward_message_id INTEGER")
             await conn.commit()
 
     async def create_job(
         self, *, actor_id: int, request_key: str, audience: str,
         text: str, recipient_ids: list[int], now: int | None = None,
         media_type: str | None = None, media_file_id: str | None = None,
+        forward_chat_id: int | None = None, forward_message_id: int | None = None,
     ) -> int:
         if int(actor_id) not in config.SUDO_ADMINS:
             raise BroadcastError("broadcast operator permission required")
-        if audience not in {"all","active","users"}:
+        if audience not in {"all","active","users","nonbuyers"}:
             raise BroadcastError("invalid broadcast audience")
         message = str(text or "").strip()
-        if media_type not in (None, "photo"):
+        if media_type not in (None, "photo", "forward"):
             raise BroadcastError("نوع رسانه پشتیبانی نمی‌شود.")
-        if media_type == "photo":
+        if media_type == "forward":
+            if not forward_chat_id or not forward_message_id or int(forward_message_id) <= 0:
+                raise BroadcastError("اطلاعات فوروارد معتبر نیست.")
+            if abs(int(forward_chat_id)) > (1 << 52):
+                raise BroadcastError("شناسه مبدأ پیام نامعتبر است.")
+            if media_file_id or message:
+                raise BroadcastError("فوروارد فقط باید به پیام اصلی اشاره کند.")
+        elif media_type == "photo":
             if not media_file_id or len(str(media_file_id)) > 512:
                 raise BroadcastError("شناسه تصویر معتبر نیست.")
             if len(message) > 1024:
@@ -111,11 +123,12 @@ class BroadcastOutbox:
             cur = await conn.execute(
                 "INSERT INTO broadcast_jobs(request_key,creator_telegram_id,"
                 "audience,text,status,created_at,updated_at,"
-                "audience_scope,media_type,media_file_id) "
-                "VALUES(?,?,?,?,'running',?,?,?,?,?)",
-                (key,int(actor_id),"all" if audience=="users" else audience,
+                "audience_scope,media_type,media_file_id,forward_chat_id,forward_message_id) "
+                "VALUES(?,?,?,?,'running',?,?,?,?,?,?,?)",
+                (key,int(actor_id),"all" if audience in ("users","nonbuyers") else audience,
                  message,instant,instant,
-                 "users" if audience=="users" else None,media_type,media_file_id),
+                 audience if audience in ("users","nonbuyers") else None,
+                 media_type,media_file_id,forward_chat_id,forward_message_id),
             )
             job_id = int(cur.lastrowid)
             await conn.executemany(
@@ -181,7 +194,7 @@ class BroadcastOutbox:
             async with conn.execute(
                 "SELECT d.job_id,d.recipient_telegram_id,j.text,"
                 "COALESCE(j.audience_scope,j.audience) AS audience,"
-                "j.media_type,j.media_file_id "
+                "j.media_type,j.media_file_id,j.forward_chat_id,j.forward_message_id "
                 "FROM broadcast_deliveries d "
                 "JOIN broadcast_jobs j ON j.id=d.job_id "
                 "WHERE j.status='running' AND d.retry_at<=? "
@@ -279,13 +292,22 @@ class BroadcastOutbox:
                 if not status or status["status"] == "paused":
                     await self.requeue_paused(job_id, ident, token)
                     continue
-                is_customer_campaign = item.get("audience") == "users"
+                is_customer_campaign = item.get("audience") in ("users","nonbuyers")
                 if is_customer_campaign and not await broadcast_audience.allows_marketing(ident):
                     await self.finish(job_id, ident, token, delivered=False,
                                       permanent=True, now=now)
                     continue
                 kw = {"reply_markup": optout_markup} if is_customer_campaign else {}
-                if item.get("media_type") == "photo":
+                if item.get("media_type") == "forward":
+                    # Bot API forwards with original source attribution; there
+                    # is no reply_markup argument for forwardMessage. Users may
+                    # still opt out through /unsubscribe at any time.
+                    await bot.forward_message(
+                        chat_id=ident,
+                        from_chat_id=int(item["forward_chat_id"]),
+                        message_id=int(item["forward_message_id"]),
+                    )
+                elif item.get("media_type") == "photo":
                     await bot.send_photo(
                         chat_id=ident, photo=str(item["media_file_id"]),
                         caption=str(item["text"]), parse_mode=None, **kw,
