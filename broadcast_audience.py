@@ -31,6 +31,7 @@ LEGACY_USER_COLUMNS: tuple[tuple[str, str], ...] = (
     ("user_trust", "user_id"),
     ("wallets", "user_id"),
     ("payg_accounts", "user_id"),
+    ("payg_topups", "user_id"),
 )
 MAX_TELEGRAM_ID = (1 << 52) - 1
 
