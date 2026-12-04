@@ -882,129 +882,185 @@ async def sudo_menu_settings(callback: CallbackQuery):
     await _render_hub(callback.message, "settings")
     await callback.answer()
 
+async def _broadcast_recipients(target: str) -> list[int]:
+    """Take a snapshot of known contacts at confirmation time."""
+    if target == "users":
+        from broadcast_audience import broadcast_audience
+        return await broadcast_audience.recipient_ids()
+    if target in {"all", "active"}:
+        return await db.get_distinct_admin_user_ids(only_active=target == "active")
+    raise BroadcastError("نوع مخاطب نامعتبر است.")
+
+
+_BROADCAST_AUDIENCE_NAMES = {
+    "users": "تمام کاربران ربات",
+    "all": "تمام نمایندگان (دارای پنل)",
+    "active": "نمایندگان دارای پنل فعال",
+}
+
+
 @sudo_router.callback_query(F.data == "sudo_menu_broadcast")
 async def sudo_menu_broadcast(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id not in config.SUDO_ADMINS:
-        await callback.answer("غیرمجاز", show_alert=True)
-        return
+        return await callback.answer("غیرمجاز", show_alert=True)
+    await state.clear()
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=config.BUTTONS["broadcast_all"], callback_data="broadcast_all")],
-        [InlineKeyboardButton(text=config.BUTTONS["broadcast_active"], callback_data="broadcast_active")],
-        [InlineKeyboardButton(text="📊 وضعیت و مدیریت ارسال‌های همگانی", callback_data="broadcastq:list")],
-        [InlineKeyboardButton(text=config.BUTTONS["back"], callback_data="ops:hub:customers")]
+        [InlineKeyboardButton(
+            text="👥 ارسال به تمام کاربران ربات", callback_data="broadcast_users",
+            style="primary",
+        )],
+        [InlineKeyboardButton(
+            text="🧩 همه نمایندگان", callback_data="broadcast_all",
+        ), InlineKeyboardButton(
+            text="✅ نمایندگان فعال", callback_data="broadcast_active",
+        )],
+        [InlineKeyboardButton(
+            text="📊 تاریخچه و مدیریت ارسال‌ها", callback_data="broadcastq:list",
+        )],
+        [InlineKeyboardButton(
+            text="🔙 بازگشت", callback_data="ops:hub:customers",
+        )],
     ])
-    await callback.message.edit_text("📣 پیام‌رسانی:", reply_markup=kb)
+    await callback.message.edit_text(
+        "📣 <b>ارسال همگانی</b>\n\n"
+        "مخاطبان را انتخاب کن. می‌توانی متن یا عکس با توضیح ارسال کنی.\n"
+        "قبل از شروع، تعداد گیرنده‌ها و پیش‌نمایش نشان داده می‌شود.\n"
+        "ارسال در صف ثبت می‌شود و امکان توقف/ادامه دارد.",
+        reply_markup=kb,
+    )
     await callback.answer()
+
+
+async def _broadcast_choose_audience(callback: CallbackQuery, state: FSMContext, target: str):
+    if callback.from_user.id not in config.SUDO_ADMINS:
+        return await callback.answer("غیرمجاز", show_alert=True)
+    await state.update_data(broadcast_target=target)
+    await state.set_state(BroadcastStates.waiting_for_text)
+    await callback.message.edit_text(
+        f"✍️ <b>{_BROADCAST_AUDIENCE_NAMES[target]}</b>\n\n"
+        "متن پیام یا عکس همراه با توضیح را ارسال کن.\n"
+        "• متن: حداکثر ۳۵۰۰ کاراکتر\n"
+        "• توضیح عکس: حداکثر ۱۰۲۴ کاراکتر\n\n"
+        "ارسال فقط پس از پیش‌نمایش و تأیید نهایی شروع می‌شود.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔙 بازگشت", callback_data="sudo_menu_broadcast"),
+        ]]),
+    )
+    await callback.answer()
+
+
+@sudo_router.callback_query(F.data == "broadcast_users")
+async def broadcast_users_selected(callback: CallbackQuery, state: FSMContext):
+    await _broadcast_choose_audience(callback, state, "users")
 
 
 @sudo_router.callback_query(F.data == "broadcast_all")
 async def broadcast_all_selected(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in config.SUDO_ADMINS:
-        await callback.answer("غیرمجاز", show_alert=True)
-        return
-    await state.update_data(broadcast_target="all")
-    await state.set_state(BroadcastStates.waiting_for_text)
-    await callback.message.edit_text(
-        "✍️ متن پیام همگانی را ارسال کنید:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=config.BUTTONS["back"], callback_data="sudo_menu_broadcast")]])
-    )
-    await callback.answer()
+    await _broadcast_choose_audience(callback, state, "all")
 
 
 @sudo_router.callback_query(F.data == "broadcast_active")
 async def broadcast_active_selected(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in config.SUDO_ADMINS:
-        await callback.answer("غیرمجاز", show_alert=True)
-        return
-    await state.update_data(broadcast_target="active")
-    await state.set_state(BroadcastStates.waiting_for_text)
-    await callback.message.edit_text(
-        "✍️ متن پیام برای ادمین‌های دارای پنل فعال را ارسال کنید:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=config.BUTTONS["back"], callback_data="sudo_menu_broadcast")]])
-    )
-    await callback.answer()
+    await _broadcast_choose_audience(callback, state, "active")
 
 
-@sudo_router.message(BroadcastStates.waiting_for_text, F.text)
+@sudo_router.message(BroadcastStates.waiting_for_text, F.text | F.photo)
 async def broadcast_receive_text(message: Message, state: FSMContext):
     if message.from_user.id not in config.SUDO_ADMINS:
         return
     data = await state.get_data()
     target = data.get("broadcast_target", "all")
-    only_active = (target == "active")
-    try:
-        recipients = await db.get_distinct_admin_user_ids(only_active=only_active)
-    except Exception:
-        recipients = []
-    count = len(recipients)
-    if count == 0:
-        await state.clear()
+    if target not in _BROADCAST_AUDIENCE_NAMES:
+        await message.answer("مخاطب مشخص نیست؛ از منوی ارسال همگانی دوباره انتخاب کن.")
+        return
+
+    photo_id = str(message.photo[-1].file_id) if message.photo else None
+    content = (message.caption if photo_id else message.text) or ""
+    content = content.strip()
+    if (photo_id and len(content) > 1024
+            or not photo_id and not 1 <= len(content) <= 3500):
         await message.answer(
-            "❌ هیچ گیرنده‌ای یافت نشد.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=config.BUTTONS["back"], callback_data="sudo_menu_broadcast")]])
+            "❌ حداکثر طول متن ۳۵۰۰ و توضیح عکس ۱۰۲۴ کاراکتر است."
         )
         return
-    proposed = (message.text or "").strip()
-    if not 1 <= len(proposed) <= 3500:
-        await message.answer("❌ متن باید بین ۱ تا ۳۵۰۰ کاراکتر باشد.")
+    try:
+        recipients = await _broadcast_recipients(target)
+    except Exception:
+        logger.exception("Could not retrieve broadcast audience")
+        await message.answer("❌ شمارش مخاطبان انجام نشد؛ چیزی ارسال نشده است.")
         return
-    await state.update_data(broadcast_text=proposed)
-    audience_txt = ("فقط پنل‌های فعال" if only_active else "همه ادمین‌ها")
-    preview = (
-        "📣 پیش‌نمایش پیام:\n\n"
-        f"{escape(proposed)}\n\n"
-        f"👥 گیرندگان: {count} نفر ({audience_txt})\n\n"
-        "برای ارسال تایید کنید."
+    if not recipients:
+        await message.answer(
+            "گیرنده‌ای یافت نشد. کاربران جدید پس از شروع گفتگوی خصوصی ربات ثبت می‌شوند."
+        )
+        return
+
+    await state.update_data(
+        broadcast_text=content,
+        broadcast_media_file_id=photo_id,
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ ارسال", callback_data="broadcast_confirm")],
-        [InlineKeyboardButton(text=config.BUTTONS["back"], callback_data="sudo_menu_broadcast")]
-    ])
-    await message.answer(preview, reply_markup=kb)
+    if photo_id:
+        await message.answer_photo(
+            photo=photo_id, caption=content or "🖼 تصویر ارسال همگانی",
+        )
+    preview = (
+        "📣 <b>پیش‌نمایش نهایی</b>\n\n"
+        + (escape(content) if not photo_id else "🖼 تصویر و متن بالا")
+        + "\n\n"
+        + f"👥 مخاطبان: <b>{len(recipients)}</b>\n"
+        + f"گروه: <b>{_BROADCAST_AUDIENCE_NAMES[target]}</b>\n\n"
+        + ("مخاطبانی که تبلیغات را غیرفعال کرده‌اند، حذف شده‌اند.\n\n"
+           if target == "users" else "")
+        + "فقط با دکمه زیر ارسال آغاز می‌شود."
+    )
+    await message.answer(preview, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"✅ تأیید ارسال به {len(recipients)} نفر",
+            callback_data="broadcast_confirm", style="success",
+        )],
+        [InlineKeyboardButton(
+            text="🔙 بازگشت", callback_data="sudo_menu_broadcast",
+        )],
+    ]))
 
 
 @sudo_router.callback_query(F.data == "broadcast_confirm")
 async def broadcast_confirm(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id not in config.SUDO_ADMINS:
-        await callback.answer("غیرمجاز", show_alert=True)
-        return
+        return await callback.answer("غیرمجاز", show_alert=True)
     data = await state.get_data()
-    text = str((data or {}).get("broadcast_text") or "").strip()
+    content = str((data or {}).get("broadcast_text") or "").strip()
     target = (data or {}).get("broadcast_target","all")
-    if not text:
-        await callback.answer("متن پیام یافت نشد.", show_alert=True)
-        return
-    if target not in {"all","active"}:
-        await callback.answer("نوع گیرنده نامعتبر است.", show_alert=True)
-        return
+    photo_id = str((data or {}).get("broadcast_media_file_id") or "").strip() or None
+    if target not in _BROADCAST_AUDIENCE_NAMES:
+        return await callback.answer("نوع گیرنده نامعتبر است.", show_alert=True)
+    if not content and not photo_id:
+        return await callback.answer("متن یا عکس یافت نشد.", show_alert=True)
     try:
-        recipients = await db.get_distinct_admin_user_ids(
-            only_active=target=="active",
-        )
-        # This stable request identity prevents a replayed inline-keyboard
-        # confirmation from enqueueing a second identical broadcast.
+        recipients = await _broadcast_recipients(target)
         request_key = (
             f"broadcast_confirm:{callback.from_user.id}:"
             f"{callback.message.chat.id}:{callback.message.message_id}"
         )
         job_id = await broadcast_outbox.create_job(
-            actor_id=callback.from_user.id,request_key=request_key,
-            audience=target,text=text,recipient_ids=list(recipients),
+            actor_id=callback.from_user.id,
+            request_key=request_key,
+            audience=target,
+            text=content,
+            recipient_ids=list(recipients),
+            media_type="photo" if photo_id else None,
+            media_file_id=photo_id,
         )
     except BroadcastError as exc:
-        await callback.answer(str(exc)[:180],show_alert=True)
-        return
+        return await callback.answer(str(exc)[:180],show_alert=True)
     except Exception:
         logger.exception("Durable broadcast enqueue failed")
-        await callback.answer(
+        return await callback.answer(
             "خطا در ثبت صف؛ هیچ ارسال همگانی شروع نشده است.",
             show_alert=True,
         )
-        return
     await state.clear()
-    # Acknowledge immediately: the scheduler drains the persistent queue
-    # in bounded batches without blocking a Telegram callback for minutes.
-    await _broadcast_show_job(callback.message,job_id)
+    await _broadcast_show_job(callback.message, job_id)
     await callback.answer("صف ارسال ثبت شد")
 
 
