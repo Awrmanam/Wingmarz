@@ -23,6 +23,9 @@ from handlers.public_handlers import public_router
 from handlers.fastly_store import fastly_router
 from handlers.channel_post_buttons import post_buttons_router
 from handlers.trial_card_admin import trial_card_admin_router
+from broadcast_audience import (
+    broadcast_audience, broadcast_preferences_router, RegisterBotContactMiddleware,
+)
 from scheduler import init_scheduler
 from style_engine import style_engine
 from premium_ui_service import premium_ui_service
@@ -64,6 +67,7 @@ class MarzbanAdminBot:
         # Initialize database
         try:
             await db.init_db()
+            await broadcast_audience.ensure_schema()
             await style_engine.init()
             # Apply saved presentation overrides before any Telegram message.
             # This also migrates old dashboard menu labels without removing
@@ -107,6 +111,9 @@ class MarzbanAdminBot:
         self.dp.message.outer_middleware(GroupOpsErrorMiddleware())
         self.dp.callback_query.outer_middleware(GroupOpsErrorMiddleware())
         self.dp.message.outer_middleware(GroupOpsStartMiddleware())
+        # Record all user-initiated private chats, including non-buyers.
+        self.dp.message.outer_middleware(RegisterBotContactMiddleware())
+        self.dp.callback_query.outer_middleware(RegisterBotContactMiddleware())
         self.dp.message.outer_middleware(ForcedJoinMiddleware(self.bot))
         self.dp.callback_query.outer_middleware(ForcedJoinMiddleware(self.bot))
         # KYC gates sensitive regular-admin panel actions after forced-join.
@@ -122,6 +129,8 @@ class MarzbanAdminBot:
         logger.info("=== ROUTER REGISTRATION ORDER (CRITICAL FOR FSM) ===")
         # The isolated Fastly callback/FSM namespace takes priority over generic
         # legacy routes. Existing panel and PAYG handlers remain unchanged.
+        self.dp.include_router(broadcast_preferences_router)
+        logger.info("Customer broadcast preferences registered")
         self.dp.include_router(trial_card_admin_router)
         logger.info("Trial QR card administrator registered")
         self.dp.include_router(post_buttons_router)
@@ -348,12 +357,20 @@ class ForcedJoinMiddleware(BaseMiddleware):
             user_id = int(user.id)
             if user_id in config.SUDO_ADMINS:
                 return await handler(event, data)
-            if getattr(event, "data", "") in {"forced_join_refresh", "ui:cancel"}:
-                return await handler(event, data)
-            if isinstance(event, Message) and str(getattr(event,"text","") or "").strip() in {
-                "/cancel","لغو","❌ لغو","انصراف"
+            # Users must be able to opt out even without channel membership.
+            if getattr(event, "data", "") in {
+                "forced_join_refresh", "ui:cancel",
+                "broadcast:unsubscribe", "broadcast:subscribe",
             }:
                 return await handler(event, data)
+            if isinstance(event, Message):
+                raw_text = str(getattr(event, "text", "") or "").strip()
+                first_word = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower() if raw_text else ""
+                if raw_text in {"/cancel", "لغو", "❌ لغو", "انصراف"} or first_word in {
+                    "/unsubscribe", "/subscribe", "/notifications",
+                    "/notifications_off", "/notifications_on",
+                }:
+                    return await handler(event, data)
 
             channels = await db.get_forced_channels()
             if not channels:

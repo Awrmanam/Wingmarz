@@ -68,6 +68,10 @@ async def decorate_cancel(method: Any) -> None:
         # Do not add a private-chat Cancel button to URL-only previews.
         # They are examples of the exact keyboard that will appear in channel.
         buttons=[b for row in markup.inline_keyboard for b in row]
+        # Marketing preference controls are intentionally the only CTA in a
+        # broadcast; do not inject the generic flow Cancel beneath them.
+        if buttons and all(str(b.callback_data or "").startswith("broadcast:") for b in buttons):
+            return
         if buttons and all(bool(b.url) or bool(getattr(b, 'copy_text', None)) for b in buttons):
             return
         if _is_home(markup):

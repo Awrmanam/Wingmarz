@@ -258,3 +258,16 @@ async def test_fastly_home_navigation_prevents_injected_cancel(monkeypatch):
     callbacks=[b.callback_data for row in msg.reply_markup.inline_keyboard for b in row]
     assert callbacks==["fastly:orders","support:home","back_to_admin_main"]
     styled.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+async def test_marketing_optout_button_does_not_get_a_flow_cancel(monkeypatch):
+    style = AsyncMock()
+    monkeypatch.setattr(cancel_ui.style_engine, "styled_button", style)
+    msg = _method(42, _markup(("🔕 لغو پیام‌های تبلیغاتی", "broadcast:unsubscribe")))
+    await cancel_ui.decorate_cancel(msg)
+    assert [[b.callback_data for b in row] for row in msg.reply_markup.inline_keyboard] == [
+        ["broadcast:unsubscribe"]
+    ]
+    style.assert_not_awaited()

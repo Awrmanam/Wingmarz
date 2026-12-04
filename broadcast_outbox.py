@@ -60,18 +60,36 @@ class BroadcastOutbox:
                 CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_created
                     ON broadcast_jobs(created_at DESC);
             """)
+            # Existing installations have the original text-only schema.
+            # Add optional image fields without deleting queued campaigns.
+            async with conn.execute("PRAGMA table_info(broadcast_jobs)") as cur:
+                columns = {str(r[1]) for r in await cur.fetchall()}
+            if "audience_scope" not in columns:
+                await conn.execute("ALTER TABLE broadcast_jobs ADD COLUMN audience_scope TEXT")
+            if "media_type" not in columns:
+                await conn.execute("ALTER TABLE broadcast_jobs ADD COLUMN media_type TEXT")
+            if "media_file_id" not in columns:
+                await conn.execute("ALTER TABLE broadcast_jobs ADD COLUMN media_file_id TEXT")
             await conn.commit()
 
     async def create_job(
         self, *, actor_id: int, request_key: str, audience: str,
         text: str, recipient_ids: list[int], now: int | None = None,
+        media_type: str | None = None, media_file_id: str | None = None,
     ) -> int:
         if int(actor_id) not in config.SUDO_ADMINS:
             raise BroadcastError("broadcast operator permission required")
-        if audience not in {"all","active"}:
+        if audience not in {"all","active","users"}:
             raise BroadcastError("invalid broadcast audience")
         message = str(text or "").strip()
-        if not message or len(message) > 3500:
+        if media_type not in (None, "photo"):
+            raise BroadcastError("نوع رسانه پشتیبانی نمی‌شود.")
+        if media_type == "photo":
+            if not media_file_id or len(str(media_file_id)) > 512:
+                raise BroadcastError("شناسه تصویر معتبر نیست.")
+            if len(message) > 1024:
+                raise BroadcastError("توضیح عکس حداکثر ۱۰۲۴ کاراکتر است.")
+        elif not message or len(message) > 3500:
             raise BroadcastError("پیام باید بین ۱ تا ۳۵۰۰ کاراکتر باشد.")
         unique = sorted({int(uid) for uid in recipient_ids if int(uid) > 0})
         if not unique:
@@ -92,9 +110,12 @@ class BroadcastOutbox:
                 return int(old[0])
             cur = await conn.execute(
                 "INSERT INTO broadcast_jobs(request_key,creator_telegram_id,"
-                "audience,text,status,created_at,updated_at) "
-                "VALUES(?,?,?,?,'running',?,?)",
-                (key,int(actor_id),audience,message,instant,instant),
+                "audience,text,status,created_at,updated_at,"
+                "audience_scope,media_type,media_file_id) "
+                "VALUES(?,?,?,?,'running',?,?,?,?,?)",
+                (key,int(actor_id),"all" if audience=="users" else audience,
+                 message,instant,instant,
+                 "users" if audience=="users" else None,media_type,media_file_id),
             )
             job_id = int(cur.lastrowid)
             await conn.executemany(
@@ -110,7 +131,8 @@ class BroadcastOutbox:
         async with aiosqlite.connect(self.db_path) as conn:
             conn.row_factory = aiosqlite.Row
             async with conn.execute(
-                "SELECT j.id,j.creator_telegram_id,j.audience,j.status,"
+                "SELECT j.id,j.creator_telegram_id,"
+                "COALESCE(j.audience_scope,j.audience) AS audience,j.status,"
                 "j.created_at,j.updated_at,"
                 "COUNT(d.recipient_telegram_id) AS total,"
                 "SUM(CASE WHEN d.state='sent' THEN 1 ELSE 0 END) AS sent,"
@@ -157,7 +179,9 @@ class BroadcastOutbox:
             conn.row_factory = aiosqlite.Row
             await conn.execute("BEGIN IMMEDIATE")
             async with conn.execute(
-                "SELECT d.job_id,d.recipient_telegram_id,j.text "
+                "SELECT d.job_id,d.recipient_telegram_id,j.text,"
+                "COALESCE(j.audience_scope,j.audience) AS audience,"
+                "j.media_type,j.media_file_id "
                 "FROM broadcast_deliveries d "
                 "JOIN broadcast_jobs j ON j.id=d.job_id "
                 "WHERE j.status='running' AND d.retry_at<=? "
@@ -196,7 +220,7 @@ class BroadcastOutbox:
 
     async def finish(
         self, job_id: int, recipient_id: int, token: str,
-        *, delivered: bool, now: int | None = None,
+        *, delivered: bool, now: int | None = None, permanent: bool = False,
     ) -> None:
         instant = int(now if now is not None else time.time())
         await self.ensure_schema()
@@ -214,12 +238,12 @@ class BroadcastOutbox:
                 await conn.execute(
                     "UPDATE broadcast_deliveries SET "
                     "attempts=attempts+1,"
-                    "state=CASE WHEN attempts>=9 THEN 'failed' ELSE 'pending' END,"
+                    "state=CASE WHEN ? OR attempts>=9 THEN 'failed' ELSE 'pending' END,"
                     "retry_at=?+MIN(3600,30*(1 << MIN(attempts,7))),"
                     "lease_token=NULL,lease_until=0,last_error='Telegram delivery failed' "
                     "WHERE job_id=? AND recipient_telegram_id=? "
                     "AND state='sending' AND lease_token=?",
-                    (instant,int(job_id),int(recipient_id),token),
+                    (1 if permanent else 0,instant,int(job_id),int(recipient_id),token),
                 )
             # Completed means all receipts have reached a terminal state,
             # whether successful or failed. The summary exposes both counts.
@@ -233,36 +257,71 @@ class BroadcastOutbox:
             await conn.commit()
 
     async def process(self, bot, *, now: int | None = None, limit: int = 20) -> int:
-        token, rows = await self.claim_due(now,limit)
+        """Deliver safely and respect preferences even after queue creation."""
+        from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
+        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+        from broadcast_audience import broadcast_audience
+
+        token, rows = await self.claim_due(now, limit)
         delivered = 0
+        optout_markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🔕 لغو پیام‌های تبلیغاتی",
+                callback_data="broadcast:unsubscribe",
+            )
+        ]])
         for item in rows:
+            ident = int(item["recipient_telegram_id"])
+            job_id = int(item["job_id"])
             try:
-                # Prevent one obvious pause race; a send already in flight
-                # before a pause can still be delivered.
-                status = await self.get_job(int(item["job_id"]))
+                # A pause can happen after the recipient was leased.
+                status = await self.get_job(job_id)
                 if not status or status["status"] == "paused":
-                    await self.requeue_paused(
-                        int(item["job_id"]),int(item["recipient_telegram_id"]),
-                        token,
-                    )
+                    await self.requeue_paused(job_id, ident, token)
                     continue
-                await bot.send_message(
-                    chat_id=int(item["recipient_telegram_id"]),
-                    text=str(item["text"]),
-                    parse_mode=None,
-                )
+                is_customer_campaign = item.get("audience") == "users"
+                if is_customer_campaign and not await broadcast_audience.allows_marketing(ident):
+                    await self.finish(job_id, ident, token, delivered=False,
+                                      permanent=True, now=now)
+                    continue
+                kw = {"reply_markup": optout_markup} if is_customer_campaign else {}
+                if item.get("media_type") == "photo":
+                    await bot.send_photo(
+                        chat_id=ident, photo=str(item["media_file_id"]),
+                        caption=str(item["text"]), parse_mode=None, **kw,
+                    )
+                else:
+                    await bot.send_message(
+                        chat_id=ident, text=str(item["text"]),
+                        parse_mode=None, **kw,
+                    )
+            except TelegramForbiddenError:
+                # The user blocked the bot; do not retry an impossible delivery.
+                if item.get("audience") == "users":
+                    try:
+                        await broadcast_audience.mark_blocked(ident)
+                    except Exception:
+                        pass
+                await self.finish(job_id, ident, token, delivered=False,
+                                  permanent=True, now=now)
+            except TelegramBadRequest as exc:
+                reason = str(exc).casefold()
+                permanent = any(x in reason for x in (
+                    "chat not found", "user is deactivated", "bot was blocked",
+                ))
+                if permanent and item.get("audience") == "users":
+                    try:
+                        await broadcast_audience.mark_blocked(ident)
+                    except Exception:
+                        pass
+                await self.finish(job_id, ident, token, delivered=False,
+                                  permanent=permanent, now=now)
             except Exception:
-                await self.finish(
-                    int(item["job_id"]),int(item["recipient_telegram_id"]),
-                    token,delivered=False,now=now,
-                )
+                await self.finish(job_id, ident, token, delivered=False, now=now)
             else:
-                await self.finish(
-                    int(item["job_id"]),int(item["recipient_telegram_id"]),
-                    token,delivered=True,now=now,
-                )
+                await self.finish(job_id, ident, token, delivered=True, now=now)
                 delivered += 1
-            if len(rows)>1:
+            if len(rows) > 1:
                 await asyncio.sleep(0.05)
         return delivered
 
