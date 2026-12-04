@@ -300,6 +300,7 @@ BUTTONS: tuple[ButtonDef, ...] = (
     ButtonDef("admin.access.add", "admin.access", "افزودن مدیر", "ops:ba:add", rank=0),
     ButtonDef("admin.reports.legacy", "admin.reports", "گزارشات تکمیلی", "sudo_menu_reports", "گزارشات قدیمی", 0),
     ButtonDef("admin.broadcast.users", "admin.broadcast", "ارسال به تمام کاربران ربات", "broadcast_users", rank=0),
+    ButtonDef("admin.broadcast.nonbuyers", "admin.broadcast", "کاربران بدون خرید", "broadcast_nonbuyers", rank=1),
     ButtonDef("admin.broadcast.all", "admin.broadcast", "ارسال به همه ادمین‌ها", "broadcast_all", rank=1),
     ButtonDef("admin.broadcast.active", "admin.broadcast", "ارسال به ادمین‌های فعال", "broadcast_active", rank=1),
     ButtonDef("admin.broadcast.confirm", "admin.broadcast", "تأیید ارسال", "broadcast_confirm", rank=20),
