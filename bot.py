@@ -357,10 +357,16 @@ class ForcedJoinMiddleware(BaseMiddleware):
             user_id = int(user.id)
             if user_id in config.SUDO_ADMINS:
                 return await handler(event, data)
-            if getattr(event, "data", "") in {"forced_join_refresh", "ui:cancel"}:
+            # Users must be able to opt out even without channel membership.
+            if getattr(event, "data", "") in {
+                "forced_join_refresh", "ui:cancel",
+                "broadcast:unsubscribe", "broadcast:subscribe",
+            }:
                 return await handler(event, data)
-            if isinstance(event, Message) and str(getattr(event,"text","") or "").strip() in {
-                "/cancel","لغو","❌ لغو","انصراف"
+            if isinstance(event, Message) and str(getattr(event,"text","") or "").strip().split("@",1)[0].split(" ",1)[0].lower() in {
+                "/cancel","لغو","❌ لغو","انصراف",
+                "/unsubscribe","/subscribe","/notifications",
+                "/notifications_off","/notifications_on",
             }:
                 return await handler(event, data)
 
