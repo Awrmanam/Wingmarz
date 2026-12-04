@@ -277,6 +277,9 @@ class BroadcastOutbox:
 
         token, rows = await self.claim_due(now, limit)
         delivered = 0
+        # Re-evaluate the non-buyer segment at delivery, too: a user may
+        # purchase after the campaign is queued but before their turn arrives.
+        nonbuyer_eligible = None
         optout_markup = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(
                 text="🔕 لغو پیام‌های تبلیغاتی",
@@ -293,6 +296,13 @@ class BroadcastOutbox:
                     await self.requeue_paused(job_id, ident, token)
                     continue
                 is_customer_campaign = item.get("audience") in ("users","nonbuyers")
+                if item.get("audience") == "nonbuyers":
+                    if nonbuyer_eligible is None:
+                        nonbuyer_eligible = set(await broadcast_audience.recipient_ids("nonbuyers"))
+                    if ident not in nonbuyer_eligible:
+                        await self.finish(job_id, ident, token, delivered=False,
+                                          permanent=True, now=now)
+                        continue
                 if is_customer_campaign and not await broadcast_audience.allows_marketing(ident):
                     await self.finish(job_id, ident, token, delivered=False,
                                       permanent=True, now=now)
