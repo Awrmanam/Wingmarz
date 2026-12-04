@@ -1002,6 +1002,7 @@ async def broadcast_receive_text(message: Message, state: FSMContext):
     if photo_id:
         await message.answer_photo(
             photo=photo_id, caption=content or "🖼 تصویر ارسال همگانی",
+            parse_mode=None,
         )
     preview = (
         "📣 <b>پیش‌نمایش نهایی</b>\n\n"
