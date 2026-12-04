@@ -363,12 +363,14 @@ class ForcedJoinMiddleware(BaseMiddleware):
                 "broadcast:unsubscribe", "broadcast:subscribe",
             }:
                 return await handler(event, data)
-            if isinstance(event, Message) and str(getattr(event,"text","") or "").strip().split("@",1)[0].split(" ",1)[0].lower() in {
-                "/cancel","لغو","❌ لغو","انصراف",
-                "/unsubscribe","/subscribe","/notifications",
-                "/notifications_off","/notifications_on",
-            }:
-                return await handler(event, data)
+            if isinstance(event, Message):
+                raw_text = str(getattr(event, "text", "") or "").strip()
+                first_word = raw_text.split(maxsplit=1)[0].split("@", 1)[0].lower() if raw_text else ""
+                if raw_text in {"/cancel", "لغو", "❌ لغو", "انصراف"} or first_word in {
+                    "/unsubscribe", "/subscribe", "/notifications",
+                    "/notifications_off", "/notifications_on",
+                }:
+                    return await handler(event, data)
 
             channels = await db.get_forced_channels()
             if not channels:
