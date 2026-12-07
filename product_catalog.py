@@ -103,6 +103,15 @@ class ProductCatalogService:
                 );
                 """
             )
+            # Legacy product-center test fixtures and older standalone shop
+            # installations may initialize plans outside Database.init_db.
+            # Keep the new column additive and idempotent in both entrypoints.
+            async with conn.execute("PRAGMA table_info(plans)") as cursor:
+                plan_columns = {str(row[1]) for row in await cursor.fetchall()}
+            if plan_columns and "per_user_traffic_limit_bytes" not in plan_columns:
+                await conn.execute(
+                    "ALTER TABLE plans ADD COLUMN per_user_traffic_limit_bytes INTEGER NULL"
+                )
             await conn.commit()
         await self.sync_from_rebecca()
 
