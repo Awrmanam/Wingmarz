@@ -101,7 +101,7 @@ class RebeccaAPI:
 
     def verify_admin(self, admin: Dict[str, Any], username: str, telegram_id: int, *,
                      data_limit: Optional[int], expire: Optional[int], users_limit: Optional[int],
-                     services: list[int]) -> Dict[str, Any]:
+                     services: list[int], max_data_limit_per_user: int | None = None) -> Dict[str, Any]:
         if admin.get("username") != username or admin.get("role") != "standard":
             raise RebeccaAPIError("Rebecca admin verification failed")
         if str(admin.get("status", "")).lower() != "active":
@@ -117,20 +117,31 @@ class RebeccaAPI:
                 raise RebeccaAPIError("Rebecca services verification failed")
         # Rebecca's upstream Standard defaults currently expose Hosts. Wingmarz
         # therefore always sends and verifies an explicit user-only profile.
-        if "permissions" in admin and not permissions_are_user_only(admin.get("permissions")):
-            raise RebeccaAPIError("Rebecca admin permissions verification failed")
+        if "permissions" in admin:
+            if not permissions_are_user_only(
+                admin.get("permissions"),
+                max_data_limit_per_user=max_data_limit_per_user,
+            ):
+                raise RebeccaAPIError("Rebecca admin permissions verification failed")
+        elif max_data_limit_per_user is not None:
+            # Never claim enforcement if a capped admin's permissions cannot
+            # be verified from Rebecca's response/readback.
+            raise RebeccaAPIError("Rebecca did not expose per-user cap permissions")
         return admin
 
     async def create_admin_verified(
         self, username: str, password: str, telegram_id: int, *,
         data_limit: Optional[int], expire: Optional[int], users_limit: Optional[int],
         services: list[int],
+        max_data_limit_per_user: int | None = None,
     ) -> Dict[str, Any]:
         payload = {
             "username": username,
             "password": password,
             "role": "standard",
-            "permissions": standard_user_only_permissions(),
+            "permissions": standard_user_only_permissions(
+                max_data_limit_per_user=max_data_limit_per_user,
+            ),
             "telegram_id": telegram_id,
             "data_limit": data_limit,
             "expire": expire,
@@ -154,8 +165,18 @@ class RebeccaAPI:
         except ValueError as exc:
             raise RebeccaAPIError("Rebecca returned an invalid admin response") from exc
         admin = admin.get("admin", admin) if isinstance(admin, dict) else {}
-        return self.verify_admin(admin, username, telegram_id, data_limit=data_limit,
-                                 expire=expire, users_limit=users_limit, services=services)
+        if max_data_limit_per_user is not None and "permissions" not in admin:
+            # A single readback after POST is safe and avoids declaring an
+            # unenforced per-user restriction successful.
+            found = await self.find_admin(username)
+            if not found:
+                raise RebeccaAPIError("Rebecca per-user cap could not be verified")
+            admin = found
+        return self.verify_admin(
+            admin, username, telegram_id,
+            data_limit=data_limit, expire=expire, users_limit=users_limit,
+            services=services, max_data_limit_per_user=max_data_limit_per_user,
+        )
 
     async def enforce_standard_user_only(self, username: str) -> Dict[str, Any]:
         """Downgrade one managed account to Standard + explicit user-only access."""
