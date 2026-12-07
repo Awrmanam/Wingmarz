@@ -5164,6 +5164,14 @@ async def order_approve(callback: CallbackQuery):
     if not plan:
         await callback.answer("پلن مربوطه یافت نشد.", show_alert=True)
         return
+    per_user_cap = getattr(plan, "per_user_traffic_limit_bytes", None)
+    if config.PANEL_PROVIDER == "rebecca" and per_user_cap is not None:
+        if plan.traffic_limit_bytes is not None and int(plan.traffic_limit_bytes) > 0:
+            await callback.answer("سقف هر کاربر فقط برای پلن با ترافیک کل نامحدود مجاز است.", show_alert=True)
+            return
+        if int(per_user_cap) <= 0:
+            await callback.answer("سقف ترافیک هر کاربر نامعتبر است.", show_alert=True)
+            return
     # Keep the original Marzban issuance behavior byte-for-byte in its provider path.
     telegram_username = first_name = last_name = None
     if config.PANEL_PROVIDER == "rebecca":
@@ -5219,6 +5227,7 @@ async def order_approve(callback: CallbackQuery):
                         existing, new_username, o['user_id'],
                         data_limit=plan.traffic_limit_bytes, expire=expire,
                         users_limit=plan.max_users, services=services,
+                        max_data_limit_per_user=per_user_cap,
                     )
             except Exception:
                 logger.error("Rebecca admin recovery lookup failed for order %s", oid)
@@ -5234,6 +5243,7 @@ async def order_approve(callback: CallbackQuery):
                     new_username, new_password, o['user_id'],
                     data_limit=plan.traffic_limit_bytes, expire=expire,
                     users_limit=plan.max_users, services=services,
+                    max_data_limit_per_user=per_user_cap,
                 )
             except RebeccaConflict:
                 # Reconcile again: the account may have appeared after the pre-POST GET.
@@ -5250,6 +5260,7 @@ async def order_approve(callback: CallbackQuery):
                         conflict_admin, new_username, o['user_id'],
                         data_limit=plan.traffic_limit_bytes, expire=expire,
                         users_limit=plan.max_users, services=services,
+                        max_data_limit_per_user=per_user_cap,
                     )
                     break
                 except Exception:
