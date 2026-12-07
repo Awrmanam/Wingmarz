@@ -182,3 +182,59 @@ async def test_unlimited_sales_wizard_collects_quota_before_expiry(monkeypatch):
     await mod.sales_enter_per_user_traffic_limit(message,state)
     assert state.update_data.await_args.kwargs["per_user_traffic_limit_bytes"] == 50*1024**3
     assert state.set_state.await_args.args[0] == mod.CreatePlanStates.waiting_for_time
+
+
+
+@pytest.mark.asyncio
+async def test_rebecca_startup_permission_repair_preserves_existing_cap(monkeypatch):
+    monkeypatch.setattr(config,"REBECCA_URL","https://rebecca.example")
+    monkeypatch.setattr(config,"REBECCA_BEARER_TOKEN","mock")
+    cap=75*1024**3
+    permissions=standard_user_only_permissions(max_data_limit_per_user=cap)
+    writes=[]
+    async def handler(request):
+        if request.method=="GET":
+            return httpx.Response(200,json=[{
+                "username":"reseller", "role":"standard", "permissions":permissions,
+            }])
+        writes.append(json.loads(request.content))
+        return httpx.Response(200,json={
+            "username":"reseller", "role":"standard",
+            "permissions":writes[-1]["permissions"],
+        })
+    tr=httpx.MockTransport(handler)
+    real=httpx.AsyncClient
+    monkeypatch.setattr(httpx,"AsyncClient",lambda *a, **kw: real(transport=tr,**kw))
+    admin=await RebeccaAPI().enforce_standard_user_only("reseller")
+    assert admin["role"]=="standard"
+    assert len(writes)==1
+    assert writes[0]["permissions"]["users"]["max_data_limit_per_user"]==cap
+    assert writes[0]["permissions"]["users"]["allow_unlimited_data"] is False
+    assert writes[0]["permissions"]["sections"]["hosts"] is False
+
+
+@pytest.mark.asyncio
+async def test_rebecca_permission_repair_refuses_to_erase_unreadable_cap(monkeypatch):
+    monkeypatch.setattr(config,"REBECCA_URL","https://rebecca.example")
+    monkeypatch.setattr(config,"REBECCA_BEARER_TOKEN","mock")
+    writes=[]
+    async def handler(request):
+        if request.method=="GET":
+            return httpx.Response(200,json=[{"username":"reseller","role":"standard"}])
+        writes.append(request)
+        return httpx.Response(200,json={})
+    tr=httpx.MockTransport(handler)
+    real=httpx.AsyncClient
+    monkeypatch.setattr(httpx,"AsyncClient",lambda *a, **kw: real(transport=tr,**kw))
+    with pytest.raises(RebeccaAPIError,match="Cannot safely preserve"):
+        await RebeccaAPI().enforce_standard_user_only("reseller")
+    assert not writes
+
+
+def test_unlimited_checkout_discloses_max_end_user_quota():
+    from checkout_presentation import plan_summary
+    unlimited = _plan(2, None, cap=100*1024**3)
+    finite = _plan(1, 200*1024**3)
+    assert "سقف حجم قابل تعیین برای هر کاربر" in plan_summary(unlimited)
+    assert "100 GB" in plan_summary(unlimited)
+    assert "سقف حجم قابل تعیین برای هر کاربر" not in plan_summary(finite)
