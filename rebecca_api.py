@@ -179,19 +179,38 @@ class RebeccaAPI:
         )
 
     async def enforce_standard_user_only(self, username: str) -> Dict[str, Any]:
-        """Downgrade one managed account to Standard + explicit user-only access."""
+        """Downgrade to Standard without accidentally removing an existing cap."""
         username = str(username or "").strip()
         if not username:
             raise RebeccaAPIError("Rebecca admin username is required")
+        current = await self.find_admin(username)
+        if not current:
+            raise RebeccaAPIError("Rebecca admin was not found")
+        users = (current.get("permissions") or {}).get("users") or {}
+        cap = users.get("max_data_limit_per_user")
+        if cap is not None:
+            try:
+                cap = int(cap)
+                if cap <= 0:
+                    cap = None
+            except (TypeError, ValueError):
+                raise RebeccaAPIError("Rebecca existing per-user cap is invalid")
         data = await self._request(
             "PUT",
             f"/api/admin/{quote(username, safe='')}",
-            json={"role": "standard", "permissions": standard_user_only_permissions()},
+            json={
+                "role": "standard",
+                "permissions": standard_user_only_permissions(
+                    max_data_limit_per_user=cap,
+                ),
+            },
         )
         admin = data.get("admin", data) if isinstance(data, dict) else {}
         if not isinstance(admin, dict) or admin.get("username") != username or admin.get("role") != "standard":
             raise RebeccaAPIError("Rebecca admin permission update verification failed")
-        if "permissions" in admin and not permissions_are_user_only(admin.get("permissions")):
+        if "permissions" in admin and not permissions_are_user_only(
+            admin.get("permissions"), max_data_limit_per_user=cap,
+        ):
             raise RebeccaAPIError("Rebecca admin permission update verification failed")
         return admin
 
