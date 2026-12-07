@@ -13,7 +13,7 @@ from typing import Any
 import aiosqlite
 from aiogram import Router, F
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.types import CallbackQuery, Message, InlineKeyboardButton, InlineKeyboardMarkup
 
 import config
@@ -237,6 +237,18 @@ def _pref_keyboard(disable: bool) -> InlineKeyboardMarkup:
             callback_data="broadcast:unsubscribe" if disable else "broadcast:subscribe",
         ),
     ]])
+
+
+@broadcast_preferences_router.message(
+    Command("broadcast"), StateFilter("*"), F.chat.type == "private"
+)
+async def broadcast_admin_shortcut(message: Message, state):
+    """Owner shortcut that bypasses stale Telegram inline keyboards and FSM."""
+    if not message.from_user or message.from_user.id not in config.SUDO_ADMINS:
+        return await message.answer("⛔ این بخش فقط برای مدیریت ربات است.")
+    await state.clear()
+    from handlers.sudo_handlers import render_broadcast_menu
+    await render_broadcast_menu(message, edit=False)
 
 
 @broadcast_preferences_router.message(Command("unsubscribe", "notifications_off"), F.chat.type == "private")
