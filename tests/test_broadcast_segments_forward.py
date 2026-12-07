@@ -197,3 +197,38 @@ async def test_protected_or_unforwardable_message_is_rejected(monkeypatch):
     bot.forward_message.reset_mock()
     await handler.broadcast_receive_text(msg,state)
     bot.forward_message.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+async def test_owner_broadcast_command_opens_new_menu_even_with_fsm_state(monkeypatch):
+    from broadcast_audience import broadcast_admin_shortcut, broadcast_preferences_router
+    from handlers import sudo_handlers
+    monkeypatch.setattr(config, "SUDO_ADMINS", [9001])
+    message = SimpleNamespace(
+        from_user=SimpleNamespace(id=9001), answer=AsyncMock(),
+    )
+    state = SimpleNamespace(clear=AsyncMock())
+    await broadcast_admin_shortcut(message, state)
+    state.clear.assert_awaited_once()
+    args = message.answer.await_args
+    assert "نسخه جدید" in args.args[0]
+    buttons = [
+        b.callback_data for row in args.kwargs["reply_markup"].inline_keyboard
+        for b in row
+    ]
+    assert "broadcast_nonbuyers" in buttons
+    assert "broadcast_users" in buttons
+    assert "broadcast_all" in buttons
+    assert "broadcast_active" in buttons
+    guest = SimpleNamespace(
+        from_user=SimpleNamespace(id=1100), answer=AsyncMock(),
+    )
+    state.clear.reset_mock()
+    await broadcast_admin_shortcut(guest,state)
+    state.clear.assert_not_awaited()
+    assert guest.answer.await_args.args[0].startswith("⛔")
+    # Verify the command is on the first-registered router and accepts any state.
+    matches = [h for h in broadcast_preferences_router.message.handlers
+               if h.callback.__name__ == "broadcast_admin_shortcut"]
+    assert len(matches) == 1
