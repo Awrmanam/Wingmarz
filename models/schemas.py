@@ -93,3 +93,6 @@ class PlanModel(BaseModel):
     is_active: bool = Field(default=True)
     allow_incremental_renewal: bool = Field(default=True)
     rebecca_service_ids: Optional[str] = None
+    # Optional Rebecca restriction for unlimited-total-traffic plans only.
+    # This is a maximum configurable quota per end user, not a default quota.
+    per_user_traffic_limit_bytes: Optional[int] = Field(default=None, gt=0)
