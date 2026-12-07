@@ -5,6 +5,7 @@ on:
     branches:
       - feature/broadcast-all-bot-users-20261205
       - feature/broadcast-forward-and-segments-20261205
+      - fix/broadcast-direct-command-20261208
   pull_request:
     branches:
       - feature/fastly-clean-storefront-20261202
