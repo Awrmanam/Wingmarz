@@ -5173,6 +5173,8 @@ async def order_approve(callback: CallbackQuery):
         if int(per_user_cap) <= 0:
             await callback.answer("سقف ترافیک هر کاربر نامعتبر است.", show_alert=True)
             return
+    # Keep older issuance calls identical unless the new cap is explicitly set.
+    cap_kwargs = {"max_data_limit_per_user": int(per_user_cap)} if per_user_cap is not None and config.PANEL_PROVIDER == "rebecca" else {}
     # Keep the original Marzban issuance behavior byte-for-byte in its provider path.
     telegram_username = first_name = last_name = None
     if config.PANEL_PROVIDER == "rebecca":
@@ -5228,7 +5230,7 @@ async def order_approve(callback: CallbackQuery):
                         existing, new_username, o['user_id'],
                         data_limit=plan.traffic_limit_bytes, expire=expire,
                         users_limit=plan.max_users, services=services,
-                        max_data_limit_per_user=per_user_cap,
+                        **cap_kwargs,
                     )
             except Exception:
                 logger.error("Rebecca admin recovery lookup failed for order %s", oid)
@@ -5244,7 +5246,7 @@ async def order_approve(callback: CallbackQuery):
                     new_username, new_password, o['user_id'],
                     data_limit=plan.traffic_limit_bytes, expire=expire,
                     users_limit=plan.max_users, services=services,
-                    max_data_limit_per_user=per_user_cap,
+                    **cap_kwargs,
                 )
             except RebeccaConflict:
                 # Reconcile again: the account may have appeared after the pre-POST GET.
@@ -5261,7 +5263,7 @@ async def order_approve(callback: CallbackQuery):
                         conflict_admin, new_username, o['user_id'],
                         data_limit=plan.traffic_limit_bytes, expire=expire,
                         users_limit=plan.max_users, services=services,
-                        max_data_limit_per_user=per_user_cap,
+                        **cap_kwargs,
                     )
                     break
                 except Exception:
