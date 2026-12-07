@@ -587,6 +587,7 @@ async def _save_rebecca_plan_from_state(callback: CallbackQuery, state: FSMConte
         name=data.get("name"),
         plan_type=data.get("plan_type", "volume"),
         traffic_limit_bytes=data.get("traffic_limit_bytes"),
+        per_user_traffic_limit_bytes=data.get("per_user_traffic_limit_bytes"),
         time_limit_seconds=data.get("time_limit_seconds"),
         max_users=data.get("max_users"),
         price=data.get("price", 0),
