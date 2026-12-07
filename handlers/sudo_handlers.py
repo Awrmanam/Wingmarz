@@ -133,6 +133,7 @@ class CreatePlanStates(StatesGroup):
     waiting_for_name = State()
     waiting_for_type = State()
     waiting_for_traffic = State()
+    waiting_for_per_user_limit = State()
     waiting_for_time = State()
     waiting_for_max_users = State()
     waiting_for_price = State()
@@ -5574,10 +5575,16 @@ async def sales_plan_name(message: Message, state: FSMContext):
         return
     await state.update_data(name=message.text.strip())
     await state.set_state(CreatePlanStates.waiting_for_type)
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="پلن حجمی", callback_data="sales_type_volume")],
-        [InlineKeyboardButton(text="پلن پکیجی (زمانی)", callback_data="sales_type_time")]
-    ])
+    rows = [
+        [InlineKeyboardButton(text="📦 پلن حجمی", callback_data="sales_type_volume")],
+        [InlineKeyboardButton(text="📅 پلن پکیجی (زمانی)", callback_data="sales_type_time")],
+    ]
+    if config.PANEL_PROVIDER == "rebecca":
+        rows.append([InlineKeyboardButton(
+            text="♾ ترافیک نامحدود + سقف هر کاربر",
+            callback_data="sales_type_unlimited",
+        )])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
     await message.answer("نوع پلن را انتخاب کنید:", reply_markup=kb)
 
 
@@ -5587,8 +5594,24 @@ async def sales_type_selected(callback: CallbackQuery, state: FSMContext):
         await callback.answer("غیرمجاز", show_alert=True)
         return
     t = callback.data.split("_")[-1]
-    await state.update_data(plan_type=t)
-    # همیشه هر سه محدودیت را می‌گیریم (اجازه نامحدود هم هست)
+    if t not in {"volume","time","unlimited"} or (
+        t == "unlimited" and config.PANEL_PROVIDER != "rebecca"
+    ):
+        return await callback.answer("نوع پلن نامعتبر است.", show_alert=True)
+    await state.update_data(plan_type=t, per_user_traffic_limit_bytes=None)
+    if t == "unlimited":
+        await state.update_data(traffic_limit_bytes=None)
+        await state.set_state(CreatePlanStates.waiting_for_per_user_limit)
+        await callback.message.edit_text(
+            "♾ <b>سرویس نامحدود</b>\n\n"
+            "سقف حجم هر کاربر نهایی را به گیگابایت وارد کن "
+            "(مثلاً <code>100</code>).\n"
+            "این سقف در مجوزهای Rebecca اعمال می‌شود و نماینده "
+            "نمی‌تواند کاربر با حجم نامحدود بسازد.\n\n"
+            "برای بدون سقف بنویس «نامحدود»."
+        )
+        await callback.answer()
+        return
     await state.set_state(CreatePlanStates.waiting_for_traffic)
     await callback.message.edit_text(
         "حجم را وارد کنید (به GB) یا بنویسید 'نامحدود':",
@@ -5603,17 +5626,54 @@ async def sales_enter_traffic(message: Message, state: FSMContext):
         return
     v = message.text.strip()
     from utils.notify import gb_to_bytes
-    if v == "نامحدود":
+    if v in {"نامحدود","∞","unlimited"}:
         await state.update_data(traffic_limit_bytes=None)
+        if config.PANEL_PROVIDER == "rebecca":
+            await state.update_data(plan_type="unlimited")
+            await state.set_state(CreatePlanStates.waiting_for_per_user_limit)
+            await message.answer(
+                "♾ حجم کل نامحدود است.\n\n"
+                "سقف هر کاربر را به گیگابایت وارد کن (مثلاً 100).\n"
+                "Rebecca اجازه ساخت اکانت بالاتر از این سقف یا بدون حجم را نخواهد داد.\n"
+                "برای بدون سقف بنویس «نامحدود»."
+            )
+            return
     else:
         try:
+            import math
             gb = float(v.replace(",", "."))
+            if not math.isfinite(gb) or not 0 < gb <= 100000:
+                raise ValueError()
             await state.update_data(traffic_limit_bytes=gb_to_bytes(gb))
-        except Exception:
-            await message.answer("فرمت حجم نامعتبر است. دوباره وارد کنید (مثال: 10 یا نامحدود)")
+        except (TypeError, ValueError, OverflowError):
+            await message.answer("فرمت حجم نامعتبر است. عدد مثبت یا «نامحدود» وارد کن.")
             return
     await state.set_state(CreatePlanStates.waiting_for_time)
     await message.answer("مدت زمان را وارد کنید (به روز) یا بنویسید 'نامحدود':")
+
+
+@sudo_router.message(CreatePlanStates.waiting_for_per_user_limit, F.text)
+async def sales_enter_per_user_traffic_limit(message: Message, state: FSMContext):
+    if message.from_user.id not in config.SUDO_ADMINS:
+        return
+    value = (message.text or "").strip().lower()
+    cap = None
+    if value not in {"نامحدود", "unlimited", "∞"}:
+        try:
+            import math
+            gb = float(value.replace(",", "."))
+            if not math.isfinite(gb) or not 0 < gb <= 100000:
+                raise ValueError()
+            from utils.notify import gb_to_bytes
+            cap = gb_to_bytes(gb)
+            if cap <= 0:
+                raise ValueError()
+        except (TypeError, ValueError, OverflowError):
+            await message.answer("عدد مثبت گیگابایت وارد کن (مثلاً 50) یا «نامحدود».")
+            return
+    await state.update_data(per_user_traffic_limit_bytes=cap)
+    await state.set_state(CreatePlanStates.waiting_for_time)
+    await message.answer("مدت اعتبار این پلن چند روز باشد؟ (مثلاً 30)")
 
 
 @sudo_router.message(CreatePlanStates.waiting_for_time, F.text)
@@ -5700,7 +5760,9 @@ async def _save_sales_plan(callback: CallbackQuery, state: FSMContext):
     from models.schemas import PlanModel
     plan = PlanModel(
         name=data.get("name"),
+        plan_type=data.get("plan_type", "volume"),
         traffic_limit_bytes=data.get("traffic_limit_bytes"),
+        per_user_traffic_limit_bytes=data.get("per_user_traffic_limit_bytes"),
         time_limit_seconds=data.get("time_limit_seconds"),
         max_users=data.get("max_users"),
         price=data.get("price"),
@@ -5733,6 +5795,7 @@ async def sales_plan_services(message: Message, state: FSMContext):
     ok = await db.add_plan(PlanModel(
         name=data["name"], plan_type=data.get("plan_type", "volume"),
         traffic_limit_bytes=data.get("traffic_limit_bytes"), time_limit_seconds=data.get("time_limit_seconds"),
+        per_user_traffic_limit_bytes=data.get("per_user_traffic_limit_bytes"),
         max_users=data.get("max_users"), price=data.get("price", 0), is_active=True,
         allow_incremental_renewal=data.get("allow_incremental_renewal", True), rebecca_service_ids=canonical,
     ))
