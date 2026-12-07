@@ -342,13 +342,52 @@ class ProductCatalogService:
             await conn.commit()
 
     async def update_plan_field(self, plan_id: int, field: str, value: Any) -> bool:
-        allowed = {"name", "price", "traffic_limit_bytes", "time_limit_seconds", "max_users", "is_active"}
+        allowed = {
+            "name", "price", "traffic_limit_bytes", "time_limit_seconds",
+            "max_users", "is_active", "per_user_traffic_limit_bytes",
+        }
         if field not in allowed:
             raise ValueError("فیلد پلن قابل ویرایش نیست.")
+        await self.ensure_schema()
         async with aiosqlite.connect(self.db_path) as conn:
-            cur = await conn.execute(f"UPDATE plans SET {field}=? WHERE id=?", (value, int(plan_id)))
-            await conn.commit()
-            return cur.rowcount > 0
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                async with conn.execute(
+                    "SELECT traffic_limit_bytes,per_user_traffic_limit_bytes FROM plans WHERE id=?",
+                    (int(plan_id),),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                if not row:
+                    await conn.rollback()
+                    return False
+                if field == "per_user_traffic_limit_bytes":
+                    if row[0] is not None and int(row[0]) > 0:
+                        raise ValueError("سقف هر کاربر فقط برای پلن نامحدود قابل تنظیم است.")
+                    if value is not None and int(value) <= 0:
+                        raise ValueError("سقف هر کاربر باید مثبت باشد.")
+                if field == "traffic_limit_bytes" and value is not None and int(value) > 0:
+                    # Switching a plan from unlimited to finite must clear
+                    # the now-incompatible future-provisioning permission.
+                    cur = await conn.execute(
+                        "UPDATE plans SET traffic_limit_bytes=?,"
+                        "per_user_traffic_limit_bytes=NULL,plan_type='volume' WHERE id=?",
+                        (int(value),int(plan_id)),
+                    )
+                elif field == "traffic_limit_bytes" and (value is None or int(value) == 0):
+                    cur = await conn.execute(
+                        "UPDATE plans SET traffic_limit_bytes=NULL,plan_type='unlimited' WHERE id=?",
+                        (int(plan_id),),
+                    )
+                else:
+                    cur = await conn.execute(
+                        f"UPDATE plans SET {field}=? WHERE id=?",
+                        (value,int(plan_id)),
+                    )
+                await conn.commit()
+                return cur.rowcount > 0
+            except Exception:
+                await conn.rollback()
+                raise
 
     async def create_plan(
         self,
@@ -360,6 +399,7 @@ class ProductCatalogService:
         traffic_bytes: int | None,
         duration_seconds: int | None,
         max_users: int | None,
+        per_user_traffic_limit_bytes: int | None = None,
     ) -> int:
         category = await self.get_category(category_id)
         if not category:
@@ -367,22 +407,31 @@ class ProductCatalogService:
         clean_name = str(name).strip()
         if not clean_name or len(clean_name) > 80:
             raise ValueError("نام پلن نامعتبر است.")
+        if per_user_traffic_limit_bytes is not None:
+            if traffic_bytes is not None and int(traffic_bytes) > 0:
+                raise ValueError("سقف هر کاربر فقط برای پلن نامحدود مجاز است.")
+            if int(per_user_traffic_limit_bytes) <= 0:
+                raise ValueError("سقف هر کاربر باید مثبت باشد.")
+        await self.ensure_schema()
         async with aiosqlite.connect(self.db_path) as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO plans(
                     name,plan_type,traffic_limit_bytes,time_limit_seconds,max_users,
-                    price,is_active,allow_incremental_renewal,rebecca_service_ids
-                ) VALUES(?,?,?,?,?,?,1,1,?)
+                    price,is_active,allow_incremental_renewal,rebecca_service_ids,
+                    per_user_traffic_limit_bytes
+                ) VALUES(?,?,?,?,?,?,1,1,?,?)
                 """,
                 (
                     clean_name,
-                    "both",
+                    "volume" if traffic_bytes is not None and int(traffic_bytes) > 0
+                    else "unlimited",
                     traffic_bytes,
                     duration_seconds,
                     max_users,
                     int(price),
                     str(category.rebecca_service_id),
+                    per_user_traffic_limit_bytes,
                 ),
             )
             plan_id = int(cur.lastrowid)
