@@ -902,11 +902,8 @@ _BROADCAST_AUDIENCE_NAMES = {
 }
 
 
-@sudo_router.callback_query(F.data == "sudo_menu_broadcast")
-async def sudo_menu_broadcast(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in config.SUDO_ADMINS:
-        return await callback.answer("غیرمجاز", show_alert=True)
-    await state.clear()
+def _broadcast_menu_view() -> tuple[str, InlineKeyboardMarkup]:
+    """One shared source for the inline menu and direct /broadcast command."""
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text="👥 ارسال به تمام کاربران ربات", callback_data="broadcast_users",
@@ -928,13 +925,29 @@ async def sudo_menu_broadcast(callback: CallbackQuery, state: FSMContext):
             text="🔙 بازگشت", callback_data="ops:hub:customers",
         )],
     ])
-    await callback.message.edit_text(
-        "📣 <b>ارسال همگانی</b>\n\n"
-        "مخاطبان را انتخاب کن. می‌توانی متن، عکس یا پست فورواردشده بفرستی.\n"
-        "قبل از شروع، تعداد گیرنده‌ها و پیش‌نمایش نشان داده می‌شود.\n"
-        "ارسال در صف ثبت می‌شود و امکان توقف/ادامه دارد.",
-        reply_markup=kb,
+    text = (
+        "📣 <b>ارسال همگانی | نسخه جدید</b>\n\n"
+        "گروه گیرنده را انتخاب کن.\n"
+        "ارسال متن، عکس و فوروارد واقعی پست تلگرام پشتیبانی می‌شود.\n"
+        "قبل از شروع، تعداد گیرندگان و پیش‌نمایش نمایش داده می‌شود."
     )
+    return text, kb
+
+
+async def render_broadcast_menu(message: Message, *, edit: bool) -> None:
+    text, kb = _broadcast_menu_view()
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+@sudo_router.callback_query(F.data == "sudo_menu_broadcast")
+async def sudo_menu_broadcast(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in config.SUDO_ADMINS:
+        return await callback.answer("غیرمجاز", show_alert=True)
+    await state.clear()
+    await render_broadcast_menu(callback.message, edit=True)
     await callback.answer()
 
 
