@@ -186,7 +186,10 @@ class RebeccaAPI:
         current = await self.find_admin(username)
         if not current:
             raise RebeccaAPIError("Rebecca admin was not found")
-        users = (current.get("permissions") or {}).get("users") or {}
+        current_permissions = current.get("permissions")
+        if not isinstance(current_permissions, dict) or not isinstance(current_permissions.get("users"), dict):
+            raise RebeccaAPIError("Cannot safely preserve existing Rebecca admin user limits")
+        users = current_permissions["users"]
         cap = users.get("max_data_limit_per_user")
         if cap is not None:
             try:
@@ -208,10 +211,17 @@ class RebeccaAPI:
         admin = data.get("admin", data) if isinstance(data, dict) else {}
         if not isinstance(admin, dict) or admin.get("username") != username or admin.get("role") != "standard":
             raise RebeccaAPIError("Rebecca admin permission update verification failed")
+        if "permissions" not in admin and cap is not None:
+            reread = await self.find_admin(username)
+            if not reread:
+                raise RebeccaAPIError("Rebecca user cap update could not be verified")
+            admin = reread
         if "permissions" in admin and not permissions_are_user_only(
             admin.get("permissions"), max_data_limit_per_user=cap,
         ):
             raise RebeccaAPIError("Rebecca admin permission update verification failed")
+        if cap is not None and "permissions" not in admin:
+            raise RebeccaAPIError("Rebecca user cap update could not be verified")
         return admin
 
     async def find_admin(self, username: str) -> Optional[Dict[str, Any]]:
