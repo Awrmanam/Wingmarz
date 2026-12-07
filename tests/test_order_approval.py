@@ -342,3 +342,38 @@ def test_credential_username_with_underscores_reaches_telegram_exactly(monkeypat
     text = callback.bot.sent[0][1]
     assert "armanstore2_support_8090" in text
     assert "<pre>" not in text and "```" not in text and "Gold" in text
+
+
+
+def test_rebecca_unlimited_order_enforces_per_end_user_ceiling_at_issuance(monkeypatch, rebecca):
+    db, callback, created = FakeDB(), FakeCallback(), []
+    db.plan.traffic_limit_bytes = None
+    db.plan.per_user_traffic_limit_bytes = 50 * 1024**3
+    db.plan.rebecca_service_ids = "1"
+    monkeypatch.setattr(sudo, "db", db)
+
+    async def create(username, password, telegram_id, **kwargs):
+        created.append(kwargs)
+        return {"username": username, "role": "standard", "status": "active"}
+
+    monkeypatch.setattr(sudo.rebecca_api, "create_admin_verified", create)
+    run(sudo.order_approve(callback))
+    assert len(created) == 1
+    assert created[0]["data_limit"] is None
+    assert created[0]["services"] == [1]
+    assert created[0]["max_data_limit_per_user"] == 50 * 1024**3
+    assert db.order["status"] == "approved"
+
+
+def test_rebecca_cap_rejected_for_finite_volume_order(monkeypatch, rebecca):
+    db, callback = FakeDB(), FakeCallback()
+    db.plan.per_user_traffic_limit_bytes = 50 * 1024**3
+    monkeypatch.setattr(sudo, "db", db)
+
+    async def unexpected_create(*args, **kwargs):
+        pytest.fail("A finite volume plan must not acquire an unlimited-only cap")
+
+    monkeypatch.setattr(sudo.rebecca_api, "create_admin_verified", unexpected_create)
+    run(sudo.order_approve(callback))
+    assert db.reservations == 0
+    assert db.order["status"] == "pending"
