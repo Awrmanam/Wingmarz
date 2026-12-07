@@ -139,15 +139,17 @@ class RebeccaAPI:
             "username": username,
             "password": password,
             "role": "standard",
-            "permissions": standard_user_only_permissions(
-                max_data_limit_per_user=max_data_limit_per_user,
-            ),
+            "permissions": standard_user_only_permissions(),
             "telegram_id": telegram_id,
             "data_limit": data_limit,
             "expire": expire,
             "users_limit": users_limit,
             "services": services,
         }
+        if max_data_limit_per_user is not None:
+            payload["permissions"] = standard_user_only_permissions(
+                max_data_limit_per_user=max_data_limit_per_user,
+            )
         try:
             async with httpx.AsyncClient(timeout=config.API_TIMEOUT) as client:
                 response = await client.post(
