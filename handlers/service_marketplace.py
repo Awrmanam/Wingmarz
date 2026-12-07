@@ -489,6 +489,7 @@ async def _render_sales_hub(message: Message) -> None:
             await _button("سرویس‌های Rebecca", "rebecca_services", fallback="🔌"),
             await _button("حذف پلن", "sales_delete", fallback="🗑"),
         ],
+        [await _button("♾ سقف هر کاربر (پلن نامحدود)", "sales_unlimited_caps", fallback="⚖️")],
         [
             await _button(
                 f"دسته‌بندی زمانی: {'فعال' if grouping else 'غیرفعال'}",
