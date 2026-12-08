@@ -335,3 +335,181 @@ def test_promax_handler_precedes_generic_start_handler():
     assert bot_code.index("self.dp.include_router(post_buttons_router)") < bot_code.index(
         "self.dp.include_router(style_admin_router)"
     )
+
+
+
+def test_generic_link_generator_validates_safe_targets_and_username():
+    assert mod._link_url("armanstore2_panel_bot", "plan_42") == (
+        "https://t.me/armanstore2_panel_bot?start=plan_42"
+    )
+    assert mod._link_url("armanstore2_panel_bot", "go_winter") == (
+        "https://t.me/armanstore2_panel_bot?start=go_winter"
+    )
+    assert mod._allowed_destination("plan_12")
+    assert mod._allowed_destination("service_15")
+    assert mod._allowed_destination("support")
+    assert not mod._allowed_destination("order_approve_15")
+    assert not mod._allowed_destination("sudo_menu_broadcast")
+    assert not mod._allowed_destination("plan_bad")
+    assert mod._custom_slug("Summer_2027") == "summer_2027"
+    with pytest.raises(ValueError):
+        mod._custom_slug("../bad")
+    with pytest.raises(ValueError):
+        mod._custom_slug("a")
+    with pytest.raises(ValueError):
+        mod._link_url("armanstore2_panel_bot", "go_$malicious")
+
+
+@pytest.mark.asyncio
+async def test_custom_admin_link_can_be_retargeted_and_disabled(monkeypatch):
+    from handlers import channel_post_buttons as mod
+    monkeypatch.setattr(mod, "_owner", lambda ev: True)
+    monkeypatch.setattr(mod, "_validate_destination_for_sale",
+                        AsyncMock(side_effect=lambda target: target))
+    monkeypatch.setattr(mod, "_bot_username",
+                        AsyncMock(return_value="armanstore2_panel_bot"))
+    save = AsyncMock(return_value=True)
+    monkeypatch.setattr(mod.db, "set_setting", save)
+    msg = SimpleNamespace(
+        text="/linkadd winter plan_42",
+        answer=AsyncMock(),
+    )
+    await mod.custom_link_add(msg)
+    save.assert_awaited_once_with("customer_deeplink_v1_winter", "plan_42")
+    assert "?start=go_winter" in msg.answer.await_args.args[0]
+    save.reset_mock()
+    msg.text = "/linkadd winter service_8"
+    await mod.custom_link_add(msg)
+    save.assert_awaited_once_with("customer_deeplink_v1_winter", "service_8")
+    save.reset_mock()
+    msg.text = "/linkdelete winter"
+    await mod.custom_link_delete(msg)
+    save.assert_awaited_once_with("customer_deeplink_v1_winter", "")
+
+
+@pytest.mark.asyncio
+async def test_custom_alias_opens_exact_public_plan_without_kyc_bypass(monkeypatch):
+    from handlers import home_navigation, plan_storefront
+    from product_catalog import product_catalog
+    from service_marketplace_service import service_marketplace_service
+    import config
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "rebecca")
+    monkeypatch.setattr(mod.db, "get_setting", AsyncMock(return_value="plan_42"))
+    monkeypatch.setattr(mod.db, "get_plan_by_id",
+                        AsyncMock(return_value=SimpleNamespace(
+                            id=42, is_active=True,
+                        )))
+    monkeypatch.setattr(product_catalog, "category_for_plan",
+                        AsyncMock(return_value=SimpleNamespace(
+                            id=8, rebecca_service_id=41,
+                            is_active=True, provider_enabled=True,
+                        )))
+    monkeypatch.setattr(service_marketplace_service, "plan_service_ids",
+                        lambda plan: [41])
+    monkeypatch.setattr(home_navigation, "has_admin_account",
+                        AsyncMock(return_value=False))
+    detail = AsyncMock()
+    monkeypatch.setattr(plan_storefront, "_render_plan_detail", detail)
+    draft = SimpleNamespace(edit_text=AsyncMock())
+    msg = SimpleNamespace(
+        text="/start go_winter", from_user=SimpleNamespace(id=111),
+        answer=AsyncMock(return_value=draft),
+    )
+    await mod.channel_purchase_deeplink(msg, SimpleNamespace(clear=AsyncMock()))
+    detail.assert_awaited_once_with(draft, "p", 8, 42, None)
+    # A prior existing reseller gets the same user-safe detail but 'a' role.
+    home_navigation.has_admin_account.return_value = True
+    detail.reset_mock()
+    await mod.channel_purchase_deeplink(msg, SimpleNamespace(clear=AsyncMock()))
+    detail.assert_awaited_once_with(draft, "a", 8, 42, None)
+
+
+@pytest.mark.asyncio
+async def test_plan_deeplink_rejects_disabled_or_unlinked_products(monkeypatch):
+    from handlers import home_navigation, plan_storefront
+    from product_catalog import product_catalog
+    from service_marketplace_service import service_marketplace_service
+    import config
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "rebecca")
+    monkeypatch.setattr(home_navigation, "has_admin_account",
+                        AsyncMock(return_value=False))
+    monkeypatch.setattr(mod.db, "get_plan_by_id",
+                        AsyncMock(return_value=SimpleNamespace(id=42,is_active=True)))
+    monkeypatch.setattr(product_catalog, "category_for_plan",
+                        AsyncMock(return_value=SimpleNamespace(
+                            id=8, rebecca_service_id=41,
+                            is_active=True, provider_enabled=True,
+                        )))
+    monkeypatch.setattr(service_marketplace_service, "plan_service_ids",lambda p: [13])
+    detail = AsyncMock()
+    monkeypatch.setattr(plan_storefront, "_render_plan_detail",detail)
+    draft=SimpleNamespace(edit_text=AsyncMock())
+    msg=SimpleNamespace(
+        text="/start plan_42",from_user=SimpleNamespace(id=111),
+        answer=AsyncMock(return_value=draft),
+    )
+    await mod.channel_purchase_deeplink(msg, SimpleNamespace(clear=AsyncMock()))
+    detail.assert_not_awaited()
+    assert "فعال نیست" in draft.edit_text.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_custom_external_link_requires_extra_user_click(monkeypatch):
+    monkeypatch.setattr(
+        mod.db, "get_setting",
+        AsyncMock(return_value="https://example.com/special-offer"),
+    )
+    msg = SimpleNamespace(
+        text="/start go_campaign",from_user=SimpleNamespace(id=14),
+        answer=AsyncMock(),
+    )
+    await mod.channel_purchase_deeplink(msg, SimpleNamespace(clear=AsyncMock()))
+    markup = msg.answer.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].url == "https://example.com/special-offer"
+    assert markup.inline_keyboard[0][0].callback_data is None
+
+
+@pytest.mark.asyncio
+async def test_deleted_custom_link_cannot_open_another_screen(monkeypatch):
+    monkeypatch.setattr(mod.db, "get_setting", AsyncMock(return_value=""))
+    msg=SimpleNamespace(
+        text="/start go_campaign",from_user=SimpleNamespace(id=14),
+        answer=AsyncMock(),
+    )
+    await mod.channel_purchase_deeplink(msg, SimpleNamespace(clear=AsyncMock()))
+    assert "غیرفعال" in msg.answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_generic_link_admin_menu_and_category_link(monkeypatch):
+    from product_catalog import product_catalog
+    monkeypatch.setattr(mod, "_owner", lambda ev: True)
+    monkeypatch.setattr(mod, "_bot_username",
+                        AsyncMock(return_value="armanstore2_panel_bot"))
+    monkeypatch.setattr(product_catalog, "categories", AsyncMock(return_value=[
+        SimpleNamespace(id=8,name="ProMax",is_active=True),
+        SimpleNamespace(id=9,name="Direct",is_active=True),
+    ]))
+    msg=SimpleNamespace(answer=AsyncMock())
+    await mod.custom_links_menu(msg)
+    assert "خرید:" in msg.answer.await_args.args[0]
+    assert "service_" not in msg.answer.await_args.args[0]
+    assert msg.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "dl:cats"
+    cb=SimpleNamespace(
+        data="dl:category:link:9",
+        message=SimpleNamespace(edit_text=AsyncMock()),
+        answer=AsyncMock(),
+    )
+    await mod.deep_link_admin_category(cb)
+    assert "?start=service_9" in cb.message.edit_text.await_args.args[0]
+    assert "Direct" in cb.message.edit_text.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_new_admin_commands_never_available_to_customers(monkeypatch):
+    monkeypatch.setattr(mod,"_owner",lambda ev: False)
+    monkeypatch.setattr(mod.db,"set_setting",AsyncMock())
+    msg=SimpleNamespace(text="/linkadd spam plan_2",answer=AsyncMock())
+    await mod.custom_link_add(msg)
+    assert "مدیریت" in msg.answer.await_args.args[0]
+    mod.db.set_setting.assert_not_awaited()

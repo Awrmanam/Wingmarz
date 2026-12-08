@@ -24,6 +24,9 @@ from database import db
 logger = logging.getLogger(__name__)
 post_buttons_router = Router(name="post_buttons")
 MAX_BUTTONS = 100
+CUSTOM_LINK_PREFIX = "customer_deeplink_v1_"
+CUSTOM_SLUG = re.compile(r"[a-z][a-z0-9_]{1,31}")
+CUSTOM_TARGET = re.compile(r"(?:service|plan)_[1-9]\d*")
 PUBLIC_POST = re.compile(r"https?://(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{4,31})/([1-9]\d*)(?:\?.*)?/?$")
 PRIVATE_POST = re.compile(r"https?://(?:www\.)?t\.me/c/([1-9]\d*)/([1-9]\d*)(?:\?.*)?/?$")
 
@@ -499,6 +502,244 @@ async def post_cancel(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+def _custom_slug(value: str) -> str:
+    slug = str(value or "").strip().lower()
+    if not CUSTOM_SLUG.fullmatch(slug):
+        raise ValueError("شناسه کوتاه باید ۲ تا ۳۲ کاراکتر انگلیسی، عدد یا _ و با حرف شروع شود.")
+    return slug
+
+
+def _link_url(username: str, payload: str) -> str:
+    """Canonical clickable Telegram link, independent of fixed product names."""
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{4,31}", username):
+        raise ValueError("نام کاربری ربات معتبر نیست.")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", payload):
+        raise ValueError("مقصد لینک نامعتبر است.")
+    return f"https://t.me/{username}?start={payload}"
+
+
+async def _bot_username(message: Message) -> str:
+    me = await message.bot.get_me()
+    return str(me.username or "")
+
+
+def _allowed_destination(value: str) -> bool:
+    """Never allow arbitrary callback_data/admin functions as public deep links."""
+    return value in {
+        "buy_reseller", "buy_fastly", "free_trial", "promax", "support",
+    } or bool(CUSTOM_TARGET.fullmatch(value))
+
+
+async def _validate_destination_for_sale(value: str) -> str:
+    """Disallow aliases to inactive/non-sellable items at creation time."""
+    raw = str(value or "").strip()
+    if raw.startswith(("https://", "http://")):
+        return _validate_url(raw)
+    if not _allowed_destination(raw):
+        raise ValueError(
+            "مقصد باید service_ID، plan_ID، buy_reseller، buy_fastly، "
+            "free_trial، support یا لینک کامل https باشد."
+        )
+    if raw.startswith(("service_", "plan_")):
+        import config
+        if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
+            raise ValueError("لینک مستقیم پلن/سرویس فقط در Rebecca فعال است.")
+        from product_catalog import product_catalog
+        if raw.startswith("service_"):
+            category_id = int(raw[8:])
+            categories = await product_catalog.categories(
+                active_only=True, sellable_only=True,
+            )
+            if not any(int(item.id) == category_id for item in categories):
+                raise ValueError("سرویس فعال و قابل فروش پیدا نشد.")
+        else:
+            from database import db
+            plan_id = int(raw[5:])
+            plan = await db.get_plan_by_id(plan_id)
+            if not plan or not plan.is_active:
+                raise ValueError("پلن فعال پیدا نشد.")
+            category = await product_catalog.category_for_plan(
+                plan_id, active_only=True,
+            )
+            if not category or not category.provider_enabled:
+                raise ValueError("این پلن به سرویس فعال برای فروش متصل نیست.")
+    return raw
+
+
+@post_buttons_router.message(Command("linkadd"), F.chat.type == "private")
+async def custom_link_add(message: Message):
+    """Owner creates a stable campaign alias, e.g. /linkadd winter plan_42."""
+    if not _owner(message):
+        return await message.answer("دسترسی مخصوص مدیریت است.")
+    parts = str(message.text or "").split(maxsplit=2)
+    if len(parts) != 3:
+        return await message.answer(
+            "🔗 فرمت ساخت لینک:\n<code>/linkadd winter plan_42</code>\n\n"
+            "مقصد می‌تواند service_ID، plan_ID، buy_reseller، buy_fastly، "
+            "free_trial، support یا آدرس کامل https باشد."
+        )
+    try:
+        slug = _custom_slug(parts[1])
+        target = await _validate_destination_for_sale(parts[2])
+        username = await _bot_username(message)
+        link = _link_url(username, f"go_{slug}")
+    except ValueError as exc:
+        return await message.answer(f"❌ {escape(str(exc))}")
+    if not await db.set_setting(f"{CUSTOM_LINK_PREFIX}{slug}", target):
+        return await message.answer("❌ لینک ذخیره نشد.")
+    await message.answer(
+        f"✅ <b>لینک دلخواه ساخته شد</b>\n\n"
+        f"مقصد: <code>{escape(target)}</code>\n"
+        f"<code>{escape(link)}</code>\n\n"
+        f"برای تغییر مقصد همین دستور را با مقصد جدید بفرست.\n"
+        f"برای غیرفعال‌سازی: <code>/linkdelete {escape(slug)}</code>",
+    )
+
+
+@post_buttons_router.message(Command("linkdelete"), F.chat.type == "private")
+async def custom_link_delete(message: Message):
+    if not _owner(message):
+        return await message.answer("دسترسی مخصوص مدیریت است.")
+    parts = str(message.text or "").split(maxsplit=1)
+    if len(parts) != 2:
+        return await message.answer("فرمت: <code>/linkdelete winter</code>")
+    try:
+        slug = _custom_slug(parts[1])
+    except ValueError as exc:
+        return await message.answer(f"❌ {escape(str(exc))}")
+    if not await db.set_setting(f"{CUSTOM_LINK_PREFIX}{slug}", ""):
+        return await message.answer("❌ غیرفعال‌سازی انجام نشد.")
+    await message.answer(f"✅ لینک <code>go_{slug}</code> غیرفعال شد.")
+
+
+@post_buttons_router.message(Command("links"), F.chat.type == "private")
+async def custom_links_menu(message: Message):
+    if not _owner(message):
+        return await message.answer("دسترسی مخصوص مدیریت است.")
+    username = await _bot_username(message)
+    await message.answer(
+        "🔗 <b>لینک‌ساز Wingmarz</b>\n\n"
+        "هر مقصد یک لینک مستقیم داخل ربات دارد. "
+        "سرویس یا پلن را از دکمه‌های زیر انتخاب کن.\n\n"
+        "🛒 خرید: <code>" + escape(_link_url(username, "buy_reseller")) + "</code>\n"
+        "🌐 Fastly: <code>" + escape(_link_url(username, "buy_fastly")) + "</code>\n"
+        "🧪 تست: <code>" + escape(_link_url(username, "free_trial")) + "</code>\n"
+        "🎧 پشتیبانی: <code>" + escape(_link_url(username, "support")) + "</code>\n\n"
+        "برای لینک با نام دلخواه:\n"
+        "<code>/linkadd summer plan_42</code>",
+        reply_markup=_kb([
+            [_btn("🔌 انتخاب سرویس", "dl:cats")],
+            [_btn("📦 انتخاب پلن مشخص", "dl:plans")],
+        ]),
+    )
+
+
+async def _link_admin_categories(message: Message, *, selecting_plan: bool) -> None:
+    from product_catalog import product_catalog
+    categories = await product_catalog.categories(active_only=True, sellable_only=True)
+    if not categories:
+        return await message.edit_text("سرویس قابل فروشی موجود نیست.")
+    rows = [
+        [_btn(f"🔌 {item.name[:38]}",
+              f"dl:category:{'plans' if selecting_plan else 'link'}:{int(item.id)}")]
+        for item in categories[:35]
+    ]
+    rows.append([_btn("⬅️ بازگشت", "dl:home")])
+    await message.edit_text(
+        "📦 یک سرویس را انتخاب کن تا "
+        + ("پلن‌هایش را ببینی." if selecting_plan else "لینک مستقیمش را دریافت کنی."),
+        reply_markup=_kb(rows),
+    )
+
+
+@post_buttons_router.callback_query(F.data.in_({"dl:home", "dl:cats", "dl:plans"}))
+async def deep_link_admin_menu(callback: CallbackQuery):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    if callback.data == "dl:home":
+        await callback.message.answer(
+            "🔗 لینک‌ها: <code>/links</code>\n"
+            "ساخت آدرس اختصاصی: <code>/linkadd name plan_42</code>"
+        )
+    else:
+        await _link_admin_categories(
+            callback.message, selecting_plan=callback.data == "dl:plans",
+        )
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("dl:category:"))
+async def deep_link_admin_category(callback: CallbackQuery):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    from product_catalog import product_catalog
+    parts = str(callback.data or "").split(":")
+    if len(parts) != 4 or parts[2] not in {"link", "plans"}:
+        return await callback.answer("گزینه نامعتبر است.", show_alert=True)
+    try:
+        category_id = int(parts[3])
+    except ValueError:
+        return await callback.answer("شناسه نامعتبر است.", show_alert=True)
+    categories = await product_catalog.categories(active_only=True, sellable_only=True)
+    category = next((x for x in categories if int(x.id) == category_id), None)
+    if category is None:
+        return await callback.answer("سرویس قابل فروش نیست.", show_alert=True)
+    if parts[2] == "link":
+        username = await _bot_username(callback.message)
+        await callback.message.edit_text(
+            f"🔌 <b>{escape(category.name)}</b>\n\n"
+            f"لینک مستقیم انتخاب پلن‌ها:\n"
+            f"<code>{escape(_link_url(username, f'service_{category_id}'))}</code>\n\n"
+            f"برای ساخت اسم دلخواه برای لینک:\n"
+            f"<code>/linkadd custom service_{category_id}</code>",
+            reply_markup=_kb([[_btn("⬅️ سرویس‌ها", "dl:cats")]]),
+        )
+    else:
+        plans = await product_catalog.plans_for_category(category_id, only_active=True)
+        rows = [
+            [_btn(f"📦 {p.name[:38]}", f"dl:plan:{category_id}:{int(p.id)}")]
+            for p in plans[:35]
+        ]
+        rows.append([_btn("⬅️ سرویس‌ها", "dl:plans")])
+        await callback.message.edit_text(
+            f"📦 <b>پلن‌های {escape(category.name)}</b>\n\n"
+            "برای دریافت لینک ورود مستقیم به صفحه هر پلن انتخاب کن.",
+            reply_markup=_kb(rows),
+        )
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("dl:plan:"))
+async def deep_link_admin_plan(callback: CallbackQuery):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    from product_catalog import product_catalog
+    parts = str(callback.data or "").split(":")
+    if len(parts) != 4:
+        return await callback.answer("گزینه نامعتبر است.", show_alert=True)
+    try:
+        category_id, plan_id = int(parts[2]), int(parts[3])
+    except ValueError:
+        return await callback.answer("شناسه نامعتبر است.", show_alert=True)
+    category = await product_catalog.get_category(category_id)
+    plan = await db.get_plan_by_id(plan_id)
+    from service_marketplace_service import service_marketplace_service
+    if not category or not category.is_active or not category.provider_enabled or not plan or not plan.is_active:
+        return await callback.answer("پلن فعال نیست.", show_alert=True)
+    if category.rebecca_service_id not in service_marketplace_service.plan_service_ids(plan):
+        return await callback.answer("پلن به این سرویس متصل نیست.", show_alert=True)
+    username = await _bot_username(callback.message)
+    await callback.message.edit_text(
+        f"📦 <b>{escape(plan.name)}</b>\n\n"
+        "لینک مستقیم صفحه پلن:\n"
+        f"<code>{escape(_link_url(username, f'plan_{plan_id}'))}</code>\n\n"
+        "لینک با اسم دلخواه:\n"
+        f"<code>/linkadd custom plan_{plan_id}</code>",
+        reply_markup=_kb([[_btn("⬅️ پلن‌های سرویس", f"dl:category:plans:{category_id}")]]),
+    )
+    await callback.answer()
+
+
 def _promax_category_candidates(categories) -> list:
     """Resolve the public ProMax alias without leaking unpublished products."""
     def normalized(value: str) -> str:
@@ -568,14 +809,86 @@ async def _open_direct_service_deeplink(message: Message, payload: str) -> None:
     )
 
 
+async def _open_direct_plan_deeplink(message: Message, plan_id: int) -> None:
+    """Open one public, active fixed-price plan without skipping payment/KYC."""
+    import config
+    from product_catalog import product_catalog
+    from service_marketplace_service import service_marketplace_service
+    from handlers.home_navigation import has_admin_account
+    from handlers.plan_storefront import _render_plan_detail
+
+    is_reseller = await has_admin_account(int(message.from_user.id))
+    source = "a" if is_reseller else "p"
+    draft = await message.answer("📦 مشاهده پلن")
+    if str(config.PANEL_PROVIDER or "").lower() == "rebecca":
+        plan = await db.get_plan_by_id(plan_id)
+        category = await product_catalog.category_for_plan(plan_id, active_only=True)
+        if (
+            plan and plan.is_active and category and category.is_active
+            and category.provider_enabled
+            and category.rebecca_service_id in service_marketplace_service.plan_service_ids(plan)
+        ):
+            await _render_plan_detail(draft, source, int(category.id), int(plan_id), None)
+            return
+    await draft.edit_text(
+        "این پلن دیگر برای فروش فعال نیست.",
+        reply_markup=_kb([[_btn("🛒 مشاهده پلن‌های موجود",
+                                 f"planmarket:root:{source}", "primary")]]),
+    )
+
+
+async def _custom_destination_for_start(message: Message, payload: str) -> str | None:
+    """Resolve an admin-managed alias; arbitrary callbacks can never be invoked."""
+    if not payload.startswith("go_"):
+        return payload
+    try:
+        slug = _custom_slug(payload[3:])
+    except ValueError:
+        return None
+    target = str(await db.get_setting(f"{CUSTOM_LINK_PREFIX}{slug}") or "").strip()
+    if not target:
+        return None
+    if target.startswith(("https://", "http://")):
+        try:
+            url = _validate_url(target)
+        except ValueError:
+            return None
+        await message.answer(
+            "🔗 <b>مقصد لینک</b>\n\nبرای باز کردن آدرس، دکمه زیر را انتخاب کن.",
+            reply_markup=_kb([[
+                InlineKeyboardButton(text="🌐 باز کردن مقصد", url=url),
+            ]]),
+        )
+        return ""  # Responded: Telegram does not allow forced external redirects.
+    if not _allowed_destination(target):
+        return None
+    return target
+
+
 @post_buttons_router.message(
     F.chat.type == "private",
-    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial|promax|service_[1-9]\d*)\s*$"),
+    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial|promax|support|service_[1-9]\d*|plan_[1-9]\d*|go_[a-z][a-z0-9_]{1,31})\s*$"),
 )
 async def channel_purchase_deeplink(message: Message, state: FSMContext):
     """Reuse the existing checkout callbacks and the protected Fastly storefront."""
     await state.clear()
     payload = (message.text or "").split()[-1]
+    resolved = await _custom_destination_for_start(message, payload)
+    if resolved == "":
+        return
+    if resolved is None:
+        return await message.answer(
+            "این لینک غیرفعال یا نامعتبر است. از /start وارد فروشگاه شو."
+        )
+    payload = resolved
+    if payload == "support":
+        from handlers.support_v2 import _render_support_home
+        draft = await message.answer("🎧 پشتیبانی")
+        await _render_support_home(draft, int(message.from_user.id))
+        return
+    if payload.startswith("plan_"):
+        await _open_direct_plan_deeplink(message, int(payload[5:]))
+        return
     if payload == "free_trial":
         from handlers.trial_ui_v2 import _render_root
         draft = await message.answer("🧪 انتخاب تست رایگان")
