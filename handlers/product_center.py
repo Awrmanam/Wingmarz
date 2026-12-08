@@ -131,12 +131,15 @@ async def _category_detail(message: Message, category_id: int) -> None:
         await message.edit_text("این دسته پیدا نشد.")
         return
     plans = await product_catalog.plans_for_category(category.id, only_active=False)
+    volume_count = sum(service_marketplace_service.plan_traffic_mode(p) == "volume" and p.is_active for p in plans)
+    unlimited_count = sum(service_marketplace_service.plan_traffic_mode(p) == "unlimited" and p.is_active for p in plans)
     provider = escape(str(category.provider_name or "ثبت نشده"))
     desc = escape(category.description) if category.description else "—"
     text = (
         f"📁 <b>{escape(category.name)}</b>\n\n"
         f"وضعیت نمایش: <b>{'✅ فعال' if category.is_active else '⛔ غیرفعال'}</b>\n"
         f"پلن‌های متصل: <b>{len(plans)}</b>\n"
+        f"📦 حجمی فعال: <b>{volume_count}</b> · ♾ نامحدود فعال: <b>{unlimited_count}</b>\n"
         f"توضیحات: {desc}\n\n"
         f"🔒 Inbound داخلی: <code>{provider}</code>\n"
         "<i>این نام داخلی به کاربر نمایش داده نمی‌شود.</i>"
@@ -153,6 +156,8 @@ async def _category_detail(message: Message, category_id: int) -> None:
         [await _button("📦 پلن‌های این دسته", f"pc:plans:{category.id}")],
         [await _button("⚙️ روش تمدید و تعرفه‌های افزایش", f"renewcfg:root:{category.id}", icon_key="renew", fallback="♻️")],
         [await _button("➕ ساخت پلن جدید", f"pc:new:{category.id}", fallback="➕")],
+        [await _button("♾ افزودن پلن نامحدود به همین سرویس",
+                       f"pc:newunlimited:{category.id}")],
         [await _button("بازگشت", "pc:root", icon_key="back", fallback="⬅️")],
     ]
     await message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -217,7 +222,7 @@ async def _plans_list(message: Message, category_id: int) -> None:
         status = "✅" if bool(plan.is_active) else "⛔"
         rows.append([
             await _button(
-                f"{status} {plan.name} · {int(plan.price or 0):,} ت",
+                f"{status} {'♾' if service_marketplace_service.plan_traffic_mode(plan) == 'unlimited' else '📦'} {plan.name} · {int(plan.price or 0):,} ت",
                 f"pc:plan:{category_id}:{int(plan.id)}",
                 fallback="📦",
             )
@@ -226,6 +231,8 @@ async def _plans_list(message: Message, category_id: int) -> None:
         rows.append([await _button("➕ ساخت اولین پلن", f"pc:new:{category_id}", fallback="➕")])
     else:
         rows.append([await _button("➕ ساخت پلن جدید", f"pc:new:{category_id}", fallback="➕")])
+    rows.append([await _button("♾ افزودن پلن نامحدود به همین سرویس",
+                               f"pc:newunlimited:{category_id}")])
     rows.append([await _button("بازگشت", f"pc:cat:{category_id}", icon_key="back", fallback="⬅️")])
     await message.edit_text(
         f"📦 <b>پلن‌های {escape(category.name)}</b>\n\nپلن موردنظر را برای ویرایش انتخاب کنید:",
@@ -452,6 +459,36 @@ async def product_center_delete_yes(callback: CallbackQuery, state: FSMContext):
         await callback.answer("پلن پیدا نشد", show_alert=True)
 
 
+@product_center_router.callback_query(F.data.startswith("pc:newunlimited:"))
+async def product_center_new_unlimited(callback: CallbackQuery, state: FSMContext):
+    """Create an independent unlimited offer on the selected EXISTING Service ID."""
+    if await _deny(callback):
+        return
+    if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
+        return await callback.answer("این گزینه مخصوص Rebecca است.", show_alert=True)
+    try:
+        category_id = int((callback.data or "").rsplit(":", 1)[-1])
+    except (ValueError, TypeError):
+        return await callback.answer("دسته نامعتبر است.", show_alert=True)
+    category = await product_catalog.get_category(category_id)
+    if not category or not category.is_active or not category.provider_enabled:
+        return await callback.answer("این سرویس Rebecca فعال نیست.", show_alert=True)
+    await state.clear()
+    await state.update_data(
+        pc_category_id=category_id,
+        pc_new_force_unlimited=True,
+        pc_new_traffic=None,
+        pc_new_per_user_cap=None,
+    )
+    await state.set_state(ProductEditStates.create_name)
+    await callback.message.edit_text(
+        f"♾ <b>پلن نامحدود جدید برای {escape(category.name)}</b>\n\n"
+        "همین سرویس Rebecca استفاده می‌شود و پلن‌های حجمی فعلی حذف یا تغییر نمی‌کنند.\n"
+        "نام پلن جدید را ارسال کن:",
+    )
+    await callback.answer()
+
+
 @product_center_router.callback_query(F.data.startswith("pc:new:"))
 async def product_center_new(callback: CallbackQuery, state: FSMContext):
     if await _deny(callback):
@@ -499,6 +536,16 @@ async def product_new_price(message: Message, state: FSMContext):
         await message.answer("قیمت باید عدد صحیح و غیرمنفی باشد.")
         return
     await state.update_data(pc_new_price=value)
+    state_data = await state.get_data()
+    if state_data.get("pc_new_force_unlimited"):
+        await state.update_data(pc_new_traffic=None)
+        await state.set_state(ProductEditStates.create_per_user_cap)
+        await message.answer(
+            "♾ حجم کل این پنل نامحدود خواهد بود.\n\n"
+            "سقف حجم هر کاربر را به گیگابایت وارد کن (مثلاً 50 یا 100).\n"
+            "برای بدون سقف عدد 0 را وارد کن."
+        )
+        return
     await state.set_state(ProductEditStates.create_traffic)
     await message.answer("حجم را به GB بفرستید. 0 یعنی نامحدود:")
 
