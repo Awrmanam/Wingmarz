@@ -101,7 +101,7 @@ class RebeccaAPI:
 
     def verify_admin(self, admin: Dict[str, Any], username: str, telegram_id: int, *,
                      data_limit: Optional[int], expire: Optional[int], users_limit: Optional[int],
-                     services: list[int]) -> Dict[str, Any]:
+                     services: list[int], max_data_limit_per_user: int | None = None) -> Dict[str, Any]:
         if admin.get("username") != username or admin.get("role") != "standard":
             raise RebeccaAPIError("Rebecca admin verification failed")
         if str(admin.get("status", "")).lower() != "active":
@@ -117,14 +117,23 @@ class RebeccaAPI:
                 raise RebeccaAPIError("Rebecca services verification failed")
         # Rebecca's upstream Standard defaults currently expose Hosts. Wingmarz
         # therefore always sends and verifies an explicit user-only profile.
-        if "permissions" in admin and not permissions_are_user_only(admin.get("permissions")):
-            raise RebeccaAPIError("Rebecca admin permissions verification failed")
+        if "permissions" in admin:
+            if not permissions_are_user_only(
+                admin.get("permissions"),
+                max_data_limit_per_user=max_data_limit_per_user,
+            ):
+                raise RebeccaAPIError("Rebecca admin permissions verification failed")
+        elif max_data_limit_per_user is not None:
+            # Never claim enforcement if a capped admin's permissions cannot
+            # be verified from Rebecca's response/readback.
+            raise RebeccaAPIError("Rebecca did not expose per-user cap permissions")
         return admin
 
     async def create_admin_verified(
         self, username: str, password: str, telegram_id: int, *,
         data_limit: Optional[int], expire: Optional[int], users_limit: Optional[int],
         services: list[int],
+        max_data_limit_per_user: int | None = None,
     ) -> Dict[str, Any]:
         payload = {
             "username": username,
@@ -137,6 +146,10 @@ class RebeccaAPI:
             "users_limit": users_limit,
             "services": services,
         }
+        if max_data_limit_per_user is not None:
+            payload["permissions"] = standard_user_only_permissions(
+                max_data_limit_per_user=max_data_limit_per_user,
+            )
         try:
             async with httpx.AsyncClient(timeout=config.API_TIMEOUT) as client:
                 response = await client.post(
@@ -154,24 +167,63 @@ class RebeccaAPI:
         except ValueError as exc:
             raise RebeccaAPIError("Rebecca returned an invalid admin response") from exc
         admin = admin.get("admin", admin) if isinstance(admin, dict) else {}
-        return self.verify_admin(admin, username, telegram_id, data_limit=data_limit,
-                                 expire=expire, users_limit=users_limit, services=services)
+        if max_data_limit_per_user is not None and "permissions" not in admin:
+            # A single readback after POST is safe and avoids declaring an
+            # unenforced per-user restriction successful.
+            found = await self.find_admin(username)
+            if not found:
+                raise RebeccaAPIError("Rebecca per-user cap could not be verified")
+            admin = found
+        return self.verify_admin(
+            admin, username, telegram_id,
+            data_limit=data_limit, expire=expire, users_limit=users_limit,
+            services=services, max_data_limit_per_user=max_data_limit_per_user,
+        )
 
     async def enforce_standard_user_only(self, username: str) -> Dict[str, Any]:
-        """Downgrade one managed account to Standard + explicit user-only access."""
+        """Downgrade to Standard without accidentally removing an existing cap."""
         username = str(username or "").strip()
         if not username:
             raise RebeccaAPIError("Rebecca admin username is required")
+        current = await self.find_admin(username)
+        if not current:
+            raise RebeccaAPIError("Rebecca admin was not found")
+        current_permissions = current.get("permissions")
+        if not isinstance(current_permissions, dict) or not isinstance(current_permissions.get("users"), dict):
+            raise RebeccaAPIError("Cannot safely preserve existing Rebecca admin user limits")
+        users = current_permissions["users"]
+        cap = users.get("max_data_limit_per_user")
+        if cap is not None:
+            try:
+                cap = int(cap)
+                if cap <= 0:
+                    cap = None
+            except (TypeError, ValueError):
+                raise RebeccaAPIError("Rebecca existing per-user cap is invalid")
         data = await self._request(
             "PUT",
             f"/api/admin/{quote(username, safe='')}",
-            json={"role": "standard", "permissions": standard_user_only_permissions()},
+            json={
+                "role": "standard",
+                "permissions": standard_user_only_permissions(
+                    max_data_limit_per_user=cap,
+                ),
+            },
         )
         admin = data.get("admin", data) if isinstance(data, dict) else {}
         if not isinstance(admin, dict) or admin.get("username") != username or admin.get("role") != "standard":
             raise RebeccaAPIError("Rebecca admin permission update verification failed")
-        if "permissions" in admin and not permissions_are_user_only(admin.get("permissions")):
+        if "permissions" not in admin and cap is not None:
+            reread = await self.find_admin(username)
+            if not reread:
+                raise RebeccaAPIError("Rebecca user cap update could not be verified")
+            admin = reread
+        if "permissions" in admin and not permissions_are_user_only(
+            admin.get("permissions"), max_data_limit_per_user=cap,
+        ):
             raise RebeccaAPIError("Rebecca admin permission update verification failed")
+        if cap is not None and "permissions" not in admin:
+            raise RebeccaAPIError("Rebecca user cap update could not be verified")
         return admin
 
     async def find_admin(self, username: str) -> Optional[Dict[str, Any]]:

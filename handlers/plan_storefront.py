@@ -118,6 +118,10 @@ async def _render_category(message: Message, source: str, category_id: int) -> N
         )
         return
 
+    modes = service_marketplace_service.group_plans_by_traffic(plans)
+    if len(modes) > 1:
+        await _render_traffic_mode_choice(message, source, category_id, category)
+        return
     grouping = await service_marketplace_service.duration_groups_enabled()
     groups = service_marketplace_service.group_plans_by_duration(plans)
     if grouping and len(groups) > 1:
@@ -137,6 +141,63 @@ async def _render_category(message: Message, source: str, category_id: int) -> N
     await _render_plan_list(message, source, category_id, plans)
 
 
+async def _render_traffic_mode_choice(
+    message: Message, source: str, category_id: int, category: Any,
+) -> None:
+    rows = [
+        [await _button("📦 پلن‌های حجمی", f"planmarket:m:{source}:{category_id}:volume")],
+        [await _button("♾ پلن‌های نامحدود", f"planmarket:m:{source}:{category_id}:unlimited")],
+        [await _button("بازگشت", f"planmarket:root:{source}", icon_key="back", fallback="⬅️")],
+    ]
+    await message.edit_text(
+        f"{await _panel_heading(category)}\n\n"
+        "نوع پلن را انتخاب کن. هر دو مدل روی همین سرویس ارائه می‌شوند.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+async def _render_traffic_mode_plans(
+    message: Message, source: str, category_id: int, mode: str,
+) -> None:
+    category = await product_catalog.get_category(category_id)
+    if not category or not category.is_active or not category.provider_enabled:
+        await message.edit_text("این سرویس دیگر فعال نیست.")
+        return
+    plans = service_marketplace_service.group_plans_by_traffic(
+        await product_catalog.plans_for_category(category_id, only_active=True)
+    ).get(mode, [])
+    if not plans:
+        await message.edit_text("پلنی برای این مدل وجود ندارد.")
+        return
+    groups = service_marketplace_service.group_plans_by_duration(plans)
+    if await service_marketplace_service.duration_groups_enabled() and len(groups) > 1:
+        rows = [
+            [await _button(
+                group.label,
+                f"planmarket:md:{source}:{category_id}:{mode}:{group.key}",
+                icon_key="calendar",fallback="🗓",
+            )] for group in groups
+        ]
+        rows.append([await _button(
+            "بازگشت", f"planmarket:c:{source}:{category_id}",
+            icon_key="back",fallback="⬅️",
+        )])
+        await message.edit_text(
+            await purchase_message(
+                "sales_purchase_duration",
+                service=await _panel_heading(category),
+                description=(f"\n\n{escape(category.description)}"
+                             if category.description else ""),
+            ),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+    await _render_plan_list(
+        message, source, category_id, plans, mode=mode,
+        back_callback=f"planmarket:c:{source}:{category_id}",
+    )
+
+
 async def _render_plan_list(
     message: Message,
     source: str,
@@ -145,6 +206,8 @@ async def _render_plan_list(
     *,
     duration_key: str | None = None,
     duration_label: str | None = None,
+    mode: str | None = None,
+    back_callback: str | None = None,
 ) -> None:
     category = await product_catalog.get_category(category_id)
     if not category:
@@ -154,13 +217,20 @@ async def _render_plan_list(
     for plan in plans:
         rows.append([
             await _button(
-                f"{plan.name} · {int(plan.price or 0):,} ت",
-                f"planmarket:p:{source}:{category_id}:{int(plan.id)}:{duration_key or '-'}",
+                f"{'♾' if service_marketplace_service.plan_traffic_mode(plan) == 'unlimited' else '📦'} {plan.name} · {int(plan.price or 0):,} ت",
+                (f"planmarket:mp:{source}:{category_id}:{int(plan.id)}:{mode}:{duration_key or '-'}"
+                 if mode is not None else
+                 f"planmarket:p:{source}:{category_id}:{int(plan.id)}:{duration_key or '-'}"),
                 icon_key="plan",
                 fallback=None,
             )
         ])
-    back = f"planmarket:c:{source}:{category_id}" if duration_key else f"planmarket:root:{source}"
+    back = (back_callback or
+            (f"planmarket:md:{source}:{category_id}:{mode}:{duration_key}"
+             if mode is not None and duration_key else
+             f"planmarket:m:{source}:{category_id}:{mode}" if mode is not None else
+             f"planmarket:c:{source}:{category_id}" if duration_key else
+             f"planmarket:root:{source}"))
     rows.append([await _button("بازگشت", back, icon_key="back", fallback="⬅️")])
     body = await purchase_message(
         "sales_purchase_plan_list",
@@ -176,12 +246,16 @@ async def _render_plan_detail(
     category_id: int,
     plan_id: int,
     duration_key: str | None,
+    mode: str | None = None,
 ) -> None:
     category = await product_catalog.get_category(category_id)
     from database import db
     plan = await db.get_plan_by_id(plan_id)
     if not category or not category.is_active or not category.provider_enabled or not plan or not plan.is_active:
         await message.edit_text("این پلن دیگر برای فروش فعال نیست.")
+        return
+    if (mode is not None and service_marketplace_service.plan_traffic_mode(plan) != mode):
+        await message.edit_text("این پلن دیگر در این دسته قرار ندارد.")
         return
     if category.rebecca_service_id not in service_marketplace_service.plan_service_ids(plan):
         await message.edit_text("این پلن دیگر برای این پنل تعریف نشده است.")
@@ -194,12 +268,19 @@ async def _render_plan_detail(
     if description:
         body += f"{escape(description)}\n\n"
     body += (
-        f"📊 حجم: <b>{_traffic_text(plan.traffic_limit_bytes)}</b>\n"
-        f"🗓 مدت: <b>{_duration_text(plan.time_limit_seconds)}</b>\n"
+        f"📊 حجم کل پنل: <b>{_traffic_text(plan.traffic_limit_bytes)}</b>\n"
+        + (f"⚖️ سقف هر کاربر: <b>{int(plan.per_user_traffic_limit_bytes)/(1024**3):g} GB</b>\n"
+           if plan.traffic_limit_bytes is None and getattr(plan,"per_user_traffic_limit_bytes",None)
+           else "")
+        + f"🗓 مدت: <b>{_duration_text(plan.time_limit_seconds)}</b>\n"
         f"👥 کاربران: <b>{_users_text(plan.max_users)}</b>\n"
         f"💵 قیمت: <b>{int(plan.price or 0):,} تومان</b>"
     )
-    if duration_key and duration_key != "-":
+    if mode is not None:
+        back = (f"planmarket:md:{source}:{category_id}:{mode}:{duration_key}"
+                if duration_key and duration_key != "-" else
+                f"planmarket:m:{source}:{category_id}:{mode}")
+    elif duration_key and duration_key != "-":
         back = f"planmarket:d:{source}:{category_id}:{duration_key}"
     else:
         back = f"planmarket:c:{source}:{category_id}"
@@ -263,6 +344,66 @@ async def plan_storefront_category(callback: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await _render_category(callback.message, parts[2], int(parts[3]))
+    await callback.answer()
+
+
+@plan_storefront_router.callback_query(F.data.startswith("planmarket:m:"))
+async def plan_storefront_traffic_mode(callback: CallbackQuery, state: FSMContext):
+    parts = (callback.data or "").split(":")
+    if len(parts) != 5 or parts[2] not in {"a","p"} or parts[4] not in {"volume","unlimited"}:
+        return await callback.answer("انتخاب نامعتبر است.", show_alert=True)
+    try:
+        category_id = int(parts[3])
+    except ValueError:
+        return await callback.answer("شناسه نامعتبر است.", show_alert=True)
+    await state.clear()
+    await _render_traffic_mode_plans(callback.message, parts[2], category_id, parts[4])
+    await callback.answer()
+
+
+@plan_storefront_router.callback_query(F.data.startswith("planmarket:md:"))
+async def plan_storefront_traffic_mode_duration(callback: CallbackQuery, state: FSMContext):
+    parts = (callback.data or "").split(":")
+    if (len(parts) != 6 or parts[2] not in {"a","p"}
+            or parts[4] not in {"volume","unlimited"}):
+        return await callback.answer("انتخاب نامعتبر است.", show_alert=True)
+    source, mode, key = parts[2], parts[4], parts[5]
+    try:
+        category_id = int(parts[3])
+    except ValueError:
+        return await callback.answer("شناسه نامعتبر است.", show_alert=True)
+    plans = service_marketplace_service.group_plans_by_traffic(
+        await product_catalog.plans_for_category(category_id, only_active=True)
+    ).get(mode, [])
+    groups = {
+        group.key:group for group in service_marketplace_service.group_plans_by_duration(plans)
+    }
+    group = groups.get(key)
+    if not group:
+        return await callback.answer("این دسته دیگر فعال نیست.", show_alert=True)
+    await state.clear()
+    await _render_plan_list(
+        callback.message, source, category_id, list(group.plans),
+        duration_key=key, duration_label=group.label, mode=mode,
+    )
+    await callback.answer()
+
+
+@plan_storefront_router.callback_query(F.data.startswith("planmarket:mp:"))
+async def plan_storefront_mode_plan(callback: CallbackQuery, state: FSMContext):
+    parts = (callback.data or "").split(":")
+    if (len(parts) != 7 or parts[2] not in {"a","p"}
+            or parts[5] not in {"volume","unlimited"}):
+        return await callback.answer("انتخاب نامعتبر است.", show_alert=True)
+    try:
+        category_id, plan_id = int(parts[3]), int(parts[4])
+    except ValueError:
+        return await callback.answer("شناسه نامعتبر است.", show_alert=True)
+    await state.clear()
+    await _render_plan_detail(
+        callback.message, parts[2], category_id, plan_id,
+        None if parts[6] == "-" else parts[6],mode=parts[5],
+    )
     await callback.answer()
 
 

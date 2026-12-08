@@ -62,6 +62,10 @@ class RebeccaPlanSelectStates(StatesGroup):
     choosing = State()
 
 
+class RebeccaUnlimitedCapStates(StatesGroup):
+    waiting_for_gb = State()
+
+
 def _authorized(user_id: int) -> bool:
     return is_staff(user_id)
 
@@ -484,6 +488,108 @@ async def _render_plan_selector(message: Message, state: FSMContext) -> bool:
     return True
 
 
+@rebecca_services_router.callback_query(F.data == "sales_unlimited_caps", RebeccaOnly())
+async def rebecca_unlimited_caps_menu(callback: CallbackQuery, state: FSMContext):
+    """Edit per-user limits for existing unlimited sales plans (future orders)."""
+    if callback.from_user.id not in config.SUDO_ADMINS:
+        return await callback.answer("غیرمجاز", show_alert=True)
+    await state.clear()
+    plans = [
+        item for item in await db.get_plans()
+        if item.traffic_limit_bytes is None or int(item.traffic_limit_bytes) <= 0
+    ]
+    rows = []
+    for plan in plans[:40]:
+        cap = getattr(plan, "per_user_traffic_limit_bytes", None)
+        caption = f"{int(cap)/(1024**3):g} GB" if cap else "بدون سقف"
+        rows.append([InlineKeyboardButton(
+            text=f"#{plan.id} {plan.name[:26]} · {caption}",
+            callback_data=f"sales_cap:select:{plan.id}",
+        )])
+    rows.append([InlineKeyboardButton(
+        text="⬅️ مدیریت پلن‌ها", callback_data="sales_manage",
+    )])
+    await callback.message.edit_text(
+        "♾ <b>سقف هر کاربر در پلن‌های نامحدود</b>\n\n"
+        "برای هر پلن سقف حجمی قابل انتخاب توسط نماینده را مشخص کن.\n"
+        "سقف جدید هنگام صدور نمایندگی‌های آینده در Rebecca اعمال می‌شود.\n"
+        "پنل‌های قبلی بدون تغییر می‌مانند."
+        + ("\n\nپلن نامحدودی ثبت نشده." if not plans else ""),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await callback.answer()
+
+
+@rebecca_services_router.callback_query(F.data.startswith("sales_cap:select:"), RebeccaOnly())
+async def rebecca_unlimited_cap_select(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in config.SUDO_ADMINS:
+        return await callback.answer("غیرمجاز", show_alert=True)
+    try:
+        plan_id = int((callback.data or "").rsplit(":", 1)[-1])
+    except ValueError:
+        return await callback.answer("شناسه نامعتبر است.", show_alert=True)
+    plan = await db.get_plan_by_id(plan_id)
+    if not plan or (
+        plan.traffic_limit_bytes is not None
+        and int(plan.traffic_limit_bytes) > 0
+    ):
+        return await callback.answer("این پلن نامحدود نیست.", show_alert=True)
+    await state.clear()
+    await state.update_data(unlimited_cap_plan_id=plan_id)
+    await state.set_state(RebeccaUnlimitedCapStates.waiting_for_gb)
+    await callback.message.edit_text(
+        f"♾ <b>{escape(plan.name)}</b>\n\n"
+        "سقف هر کاربر را به گیگابایت وارد کن (مثلاً 50، 100، 250).\n"
+        "با این سقف نماینده اجازه ایجاد اکانت بالاتر یا نامحدود ندارد.\n"
+        "برای حذف سقف بنویس «نامحدود».\n\n"
+        "این تغییر فقط بر سفارش‌های جدید اثر می‌گذارد.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="⬅️ بازگشت", callback_data="sales_unlimited_caps"),
+        ]]),
+    )
+    await callback.answer()
+
+
+@rebecca_services_router.message(
+    RebeccaUnlimitedCapStates.waiting_for_gb, F.text, RebeccaOnly()
+)
+async def rebecca_unlimited_cap_save(message: Message, state: FSMContext):
+    if message.from_user.id not in config.SUDO_ADMINS:
+        return
+    data = await state.get_data()
+    plan_id = int(data.get("unlimited_cap_plan_id") or 0)
+    plan = await db.get_plan_by_id(plan_id)
+    if not plan or (
+        plan.traffic_limit_bytes is not None
+        and int(plan.traffic_limit_bytes) > 0
+    ):
+        await state.clear()
+        return await message.answer("پلن نامعتبر شده؛ از مدیریت فروش دوباره انتخاب کن.")
+    raw = (message.text or "").strip().lower()
+    cap = None
+    if raw not in {"نامحدود", "unlimited", "∞"}:
+        try:
+            import math
+            gb = float(raw.replace(",", "."))
+            if not math.isfinite(gb) or not 0 < gb <= 100000:
+                raise ValueError()
+            cap = int(gb * (1024 ** 3))
+            if cap <= 0:
+                raise ValueError()
+        except (ValueError, TypeError, OverflowError):
+            return await message.answer("عدد مثبت گیگابایت یا «نامحدود» وارد کن.")
+    ok = await db.update_plan(
+        plan_id, per_user_traffic_limit_bytes=cap,
+    )
+    await state.clear()
+    await message.answer(
+        (f"✅ سقف هر کاربر برای پلن «{escape(plan.name)}» "
+         f"به {'نامحدود' if cap is None else f'{cap/(1024**3):g} گیگابایت'} "
+         "تغییر کرد.\nفقط خریدهای بعدی با این تنظیم صادر می‌شوند.")
+        if ok else "❌ ذخیره تنظیم سقف ناموفق بود.",
+    )
+
+
 @rebecca_services_router.callback_query(F.data.startswith("sales_renew_mode_"), RebeccaOnly())
 async def rebecca_plan_create_services(callback: CallbackQuery, state: FSMContext):
     if await _deny(callback):
@@ -587,6 +693,7 @@ async def _save_rebecca_plan_from_state(callback: CallbackQuery, state: FSMConte
         name=data.get("name"),
         plan_type=data.get("plan_type", "volume"),
         traffic_limit_bytes=data.get("traffic_limit_bytes"),
+        per_user_traffic_limit_bytes=data.get("per_user_traffic_limit_bytes"),
         time_limit_seconds=data.get("time_limit_seconds"),
         max_users=data.get("max_users"),
         price=data.get("price", 0),

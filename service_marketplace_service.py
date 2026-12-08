@@ -97,6 +97,19 @@ class ServiceMarketplaceService:
         except (TypeError, ValueError):
             return []
 
+    @staticmethod
+    def plan_traffic_mode(plan: Any) -> str:
+        """An unlimited offer can coexist with volume offers on one Service ID."""
+        value = getattr(plan, "traffic_limit_bytes", None)
+        return "unlimited" if value is None or int(value) <= 0 else "volume"
+
+    @classmethod
+    def group_plans_by_traffic(cls, plans: list[Any]) -> dict[str, list[Any]]:
+        groups: dict[str, list[Any]] = {"volume": [], "unlimited": []}
+        for plan in plans:
+            groups[cls.plan_traffic_mode(plan)].append(plan)
+        return {key: items for key, items in groups.items() if items}
+
     async def plans_for_service(self, service_id: int) -> list[Any]:
         service_id = int(service_id)
         plans = await db.get_plans(only_active=True)

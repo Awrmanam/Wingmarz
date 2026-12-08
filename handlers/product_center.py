@@ -25,6 +25,7 @@ class ProductEditStates(StatesGroup):
     create_description = State()
     create_price = State()
     create_traffic = State()
+    create_per_user_cap = State()
     create_days = State()
     create_users = State()
 
@@ -249,13 +250,17 @@ async def _plan_detail(message: Message, category_id: int, plan_id: int) -> None
         await message.edit_text("پلن یا دسته پیدا نشد.")
         return
     description = await product_catalog.plan_description(plan_id)
+    per_user_cap = getattr(plan, "per_user_traffic_limit_bytes", None)
+    cap_label = (f"{int(per_user_cap)/(1024**3):g} GB" if per_user_cap else "بدون سقف")
     text = (
         f"📦 <b>{escape(plan.name)}</b>\n"
         f"📁 دسته: <b>{escape(category.name)}</b>\n\n"
         f"📝 توضیحات: {escape(description) if description else '—'}\n"
         f"💵 قیمت: <b>{int(plan.price or 0):,} تومان</b>\n"
         f"📊 حجم: <b>{_traffic_text(plan.traffic_limit_bytes)}</b>\n"
-        f"🗓 زمان: <b>{_duration_text(plan.time_limit_seconds)}</b>\n"
+        + (f"⚖️ سقف حجم هر کاربر: <b>{cap_label}</b>\n"
+           if plan.traffic_limit_bytes is None or int(plan.traffic_limit_bytes) <= 0 else "")
+        + f"🗓 زمان: <b>{_duration_text(plan.time_limit_seconds)}</b>\n"
         f"👥 کاربران: <b>{_users_text(plan.max_users)}</b>\n"
         f"وضعیت: <b>{'✅ فعال' if plan.is_active else '⛔ غیرفعال'}</b>"
     )
@@ -272,6 +277,8 @@ async def _plan_detail(message: Message, category_id: int, plan_id: int) -> None
             await _button("🗓 زمان", f"pc:editplan:days:{category_id}:{plan_id}"),
             await _button("👥 کاربران", f"pc:editplan:users:{category_id}:{plan_id}"),
         ],
+        *([[await _button("⚖️ سقف حجم هر کاربر", f"pc:editplan:cap:{category_id}:{plan_id}")]]
+          if plan.traffic_limit_bytes is None or int(plan.traffic_limit_bytes) <= 0 else []),
         [await _button(
             "⛔ غیرفعال‌کردن" if plan.is_active else "✅ فعال‌کردن",
             f"pc:plantoggle:{category_id}:{plan_id}",
@@ -312,10 +319,14 @@ async def product_center_edit_plan(callback: CallbackQuery, state: FSMContext):
     if await _deny(callback):
         return
     parts = callback.data.split(":")
-    if len(parts) != 5 or parts[2] not in {"name", "description", "price", "traffic", "days", "users"}:
+    if len(parts) != 5 or parts[2] not in {"name", "description", "price", "traffic", "days", "users", "cap"}:
         await callback.answer("نامعتبر", show_alert=True)
         return
     field, category_id, plan_id = parts[2], int(parts[3]), int(parts[4])
+    if field == "cap":
+        plan = await db.get_plan_by_id(plan_id)
+        if not plan or (plan.traffic_limit_bytes is not None and int(plan.traffic_limit_bytes) > 0):
+            return await callback.answer("سقف هر کاربر فقط برای پلن نامحدود مجاز است.", show_alert=True)
     prompts = {
         "name": "نام جدید پلن را بفرستید:",
         "description": "توضیحات جدید را بفرستید. برای حذف توضیحات - بفرستید:",
@@ -323,6 +334,7 @@ async def product_center_edit_plan(callback: CallbackQuery, state: FSMContext):
         "traffic": "حجم را به GB بفرستید. 0 یعنی نامحدود:",
         "days": "مدت را به روز بفرستید. 0 یعنی نامحدود. مثال: 30",
         "users": "حداکثر تعداد کاربر را بفرستید. 0 یعنی نامحدود:",
+        "cap": "⚖️ سقف حجم هر کاربر در پلن نامحدود را به GB بفرستید. 0 یعنی بدون سقف:",
     }
     await state.clear()
     await state.update_data(pc_kind="plan", pc_field=field, pc_category_id=category_id, pc_plan_id=plan_id)
@@ -367,10 +379,20 @@ async def product_center_edit_value(message: Message, state: FSMContext):
                 raise ValueError("قیمت نمی‌تواند منفی باشد.")
             await product_catalog.update_plan_field(plan_id, "price", number)
         elif field == "traffic":
+            import math
             number = float(value)
-            if number < 0:
+            if not math.isfinite(number) or not 0 <= number <= 100000:
                 raise ValueError("حجم نامعتبر است.")
             await product_catalog.update_plan_field(plan_id, "traffic_limit_bytes", None if number == 0 else int(number * 1024 ** 3))
+        elif field == "cap":
+            import math
+            number = float(value)
+            if not math.isfinite(number) or not 0 <= number <= 100000:
+                raise ValueError("سقف حجم هر کاربر نامعتبر است.")
+            cap = None if number == 0 else int(number * 1024 ** 3)
+            if number > 0 and not cap:
+                raise ValueError("سقف حجم هر کاربر بسیار کوچک است.")
+            await product_catalog.update_plan_field(plan_id, "per_user_traffic_limit_bytes", cap)
         elif field == "days":
             number = int(value)
             if number < 0:
@@ -484,13 +506,42 @@ async def product_new_price(message: Message, state: FSMContext):
 @product_center_router.message(ProductEditStates.create_traffic, F.text)
 async def product_new_traffic(message: Message, state: FSMContext):
     try:
+        import math
         value = float((message.text or "").strip())
-        if value < 0:
+        if not math.isfinite(value) or not 0 <= value <= 100000:
             raise ValueError
     except ValueError:
         await message.answer("حجم باید عدد غیرمنفی باشد.")
         return
     await state.update_data(pc_new_traffic=None if value == 0 else int(value * 1024 ** 3))
+    if value == 0:
+        await state.set_state(ProductEditStates.create_per_user_cap)
+        await message.answer(
+            "♾ حجم کل پلن نامحدود است.\n\n"
+            "سقف حجم قابل تعریف برای هر کاربر را به GB وارد کن (مثلاً 50 یا 100).\n"
+            "در Rebecca امکان تعریف حجم بالاتر یا نامحدود برای نماینده بسته می‌شود.\n"
+            "0 یعنی بدون سقف برای هر کاربر."
+        )
+        return
+    await state.update_data(pc_new_per_user_cap=None)
+    await state.set_state(ProductEditStates.create_days)
+    await message.answer("مدت پلن را به روز بفرستید. مثال 30؛ عدد 0 یعنی نامحدود:")
+
+
+@product_center_router.message(ProductEditStates.create_per_user_cap, F.text)
+async def product_new_per_user_cap(message: Message, state: FSMContext):
+    try:
+        import math
+        value = float((message.text or "").strip())
+        if not math.isfinite(value) or not 0 <= value <= 100000:
+            raise ValueError()
+        cap = None if value == 0 else int(value * 1024 ** 3)
+        if value > 0 and not cap:
+            raise ValueError()
+    except (ValueError, OverflowError):
+        await message.answer("سقف را به گیگابایت وارد کن، مثلاً 50؛ یا 0 برای بدون سقف.")
+        return
+    await state.update_data(pc_new_per_user_cap=cap)
     await state.set_state(ProductEditStates.create_days)
     await message.answer("مدت پلن را به روز بفرستید. مثال 30؛ عدد 0 یعنی نامحدود:")
 
@@ -529,6 +580,7 @@ async def product_new_users(message: Message, state: FSMContext):
             traffic_bytes=data.get("pc_new_traffic"),
             duration_seconds=data.get("pc_new_duration"),
             max_users=None if value == 0 else value,
+            per_user_traffic_limit_bytes=data.get("pc_new_per_user_cap"),
         )
     except ValueError as exc:
         await state.clear()

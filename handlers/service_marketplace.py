@@ -61,7 +61,9 @@ async def _service_label(service: Any) -> str:
 async def _plan_button_label(plan: Any) -> str:
     name = str(plan.name)
     price = int(getattr(plan, "price", 0) or 0)
-    return f"{name} · {price:,} ت"
+    kind = service_marketplace_service.plan_traffic_mode(plan)
+    prefix = "♾" if kind == "unlimited" else "📦"
+    return f"{prefix} {name} · {price:,} ت"
 
 
 async def _home_callback_for(user_id: int) -> str:
@@ -162,16 +164,8 @@ async def _render_purchase_services(message: Message, source: str) -> None:
     services = await service_marketplace_service.sellable_services()
     if len(services) == 1:
         service = services[0][0]
-        plans = await service_marketplace_service.plans_for_service(service.rebecca_service_id)
-        groups = service_marketplace_service.group_plans_by_duration(plans)
-        home = "back_to_admin_main" if source == "a" else "public_back_main"
-        if await service_marketplace_service.duration_groups_enabled() and len(groups) > 1:
-            rows = [[await _button(group.label, f"svcmarket:d:{source}:{int(service.id)}:{group.key}")] for group in groups]
-            rows.append([await _button("بازگشت", home, fallback="⬅️")])
-            title = await _render_tokens(escape(str(service.display_name)))
-            await message.edit_text(config.MESSAGES["sales_duration_select"].format(service=title), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-        else:
-            await _render_plans(message, source=source, catalog_id=service.id, plans=plans, back_callback=home)
+        back = "back_to_admin_main" if source == "a" else "public_back_main"
+        await _render_service_offers(message, source, service, back_callback=back)
         return
     rows = []
     lines = [
@@ -251,6 +245,124 @@ async def _render_plans(
     )
 
 
+async def _render_service_offers(
+    message: Message, source: str, service: Any,
+    *, back_callback: str | None = None,
+) -> None:
+    plans = await service_marketplace_service.plans_for_service(service.rebecca_service_id)
+    if not plans:
+        await message.edit_text("برای این سرویس پلن فعالی وجود ندارد.")
+        return
+    modes = service_marketplace_service.group_plans_by_traffic(plans)
+    if len(modes) > 1:
+        title = await _render_tokens(escape(str(service.display_name)))
+        rows = [
+            [await _button("📦 پلن‌های حجمی", f"svcmarket:m:{source}:{service.id}:volume")],
+            [await _button("♾ پلن‌های نامحدود", f"svcmarket:m:{source}:{service.id}:unlimited")],
+            [await _button(
+                "بازگشت", back_callback or f"svcmarket:root:{source}",
+                icon_key="back", fallback="⬅️",
+            )],
+        ]
+        await message.edit_text(
+            f"🔌 <b>{title}</b>\n\nنوع سرویس موردنظرت را انتخاب کن.\n"
+            "هر دو مدل از همین سرویس Rebecca صادر می‌شوند.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+    await _render_duration_or_plans(
+        message, source, service, plans,
+        back_callback=back_callback or f"svcmarket:root:{source}",
+    )
+
+
+async def _render_duration_or_plans(
+    message: Message, source: str, service: Any, plans: list[Any],
+    *, back_callback: str,
+    mode: str | None = None,
+) -> None:
+    groups = service_marketplace_service.group_plans_by_duration(plans)
+    if await service_marketplace_service.duration_groups_enabled() and len(groups) > 1:
+        rows = [
+            [await _button(
+                group.label,
+                (f"svcmarket:md:{source}:{int(service.id)}:{mode}:{group.key}"
+                 if mode is not None
+                 else f"svcmarket:d:{source}:{int(service.id)}:{group.key}"),
+                fallback="🗓",
+            )] for group in groups
+        ]
+        rows.append([await _button("بازگشت", back_callback, icon_key="back", fallback="⬅️")])
+        title = await _render_tokens(escape(str(service.display_name)))
+        await message.edit_text(
+            config.MESSAGES["sales_duration_select"].format(service=title),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+    await _render_plans(
+        message, source=source, catalog_id=int(service.id), plans=plans,
+        back_callback=back_callback,
+    )
+
+
+@service_marketplace_router.callback_query(F.data.startswith("svcmarket:m:"))
+async def service_purchase_mode(callback: CallbackQuery, state: FSMContext):
+    parts = (callback.data or "").split(":")
+    if len(parts) != 5 or parts[2] not in {"a","p"} or parts[4] not in {"volume","unlimited"}:
+        return await callback.answer("انتخاب نامعتبر است.", show_alert=True)
+    source, mode = parts[2], parts[4]
+    try:
+        catalog_id = int(parts[3])
+    except ValueError:
+        return await callback.answer("شناسه سرویس نامعتبر است.", show_alert=True)
+    service = await service_marketplace_service.get_service_by_catalog_id(catalog_id)
+    if not service:
+        return await callback.answer("سرویس غیرفعال است.", show_alert=True)
+    plans = service_marketplace_service.group_plans_by_traffic(
+        await service_marketplace_service.plans_for_service(service.rebecca_service_id)
+    ).get(mode, [])
+    if not plans:
+        return await callback.answer("این مدل دیگر برای فروش فعال نیست.", show_alert=True)
+    await state.clear()
+    await _render_duration_or_plans(
+        callback.message, source, service, plans,
+        back_callback=f"svcmarket:s:{source}:{catalog_id}", mode=mode,
+    )
+    await callback.answer()
+
+
+@service_marketplace_router.callback_query(F.data.startswith("svcmarket:md:"))
+async def service_purchase_mode_duration(callback: CallbackQuery):
+    parts = (callback.data or "").split(":")
+    if (len(parts) != 6 or parts[2] not in {"a","p"}
+            or parts[4] not in {"volume","unlimited"}):
+        return await callback.answer("انتخاب نامعتبر است.", show_alert=True)
+    source, mode, key = parts[2], parts[4], parts[5]
+    try:
+        catalog_id = int(parts[3])
+    except ValueError:
+        return await callback.answer("شناسه سرویس نامعتبر است.", show_alert=True)
+    service = await service_marketplace_service.get_service_by_catalog_id(catalog_id)
+    if not service:
+        return await callback.answer("سرویس غیرفعال است.", show_alert=True)
+    plans = service_marketplace_service.group_plans_by_traffic(
+        await service_marketplace_service.plans_for_service(service.rebecca_service_id)
+    ).get(mode, [])
+    groups = {
+        group.key: group
+        for group in service_marketplace_service.group_plans_by_duration(plans)
+    }
+    group = groups.get(key)
+    if not group:
+        return await callback.answer("پلن انتخاب‌شده دیگر فعال نیست.", show_alert=True)
+    await _render_plans(
+        callback.message, source=source, catalog_id=catalog_id,
+        plans=list(group.plans), duration_label=group.label,
+        back_callback=f"svcmarket:m:{source}:{catalog_id}:{mode}",
+    )
+    await callback.answer()
+
+
 @service_marketplace_router.callback_query(F.data.startswith("svcmarket:root:"))
 async def service_purchase_root(callback: CallbackQuery, state: FSMContext):
     source = (callback.data or "").rsplit(":", 1)[-1]
@@ -282,29 +394,11 @@ async def service_purchase_service(callback: CallbackQuery, state: FSMContext):
     if not plans:
         await callback.answer("برای این سرویس پلن فعالی وجود ندارد.", show_alert=True)
         return
-    groups = service_marketplace_service.group_plans_by_duration(plans)
-    grouping = await service_marketplace_service.duration_groups_enabled()
-    if not grouping or len(groups) <= 1:
-        await _render_plans(callback.message, source=source, catalog_id=catalog_id, plans=plans)
-        await callback.answer()
-        return
-
-    rows = [
-        [
-            await _button(
-                group.label,
-                f"svcmarket:d:{source}:{catalog_id}:{group.key}",
-                fallback="🗓",
-            )
-        ]
-        for group in groups
-    ]
-    back = f"svcmarket:root:{source}" if len(await service_marketplace_service.sellable_services()) > 1 else ("back_to_admin_main" if source == "a" else "public_back_main")
-    rows.append([await _button("بازگشت", back, icon_key="back", fallback="⬅️")])
-    title = await _render_tokens(escape(str(service.display_name)))
-    await callback.message.edit_text(
-        config.MESSAGES["sales_duration_select"].format(service=title),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    back = (f"svcmarket:root:{source}"
+            if len(await service_marketplace_service.sellable_services()) > 1
+            else ("back_to_admin_main" if source == "a" else "public_back_main"))
+    await _render_service_offers(
+        callback.message, source, service, back_callback=back,
     )
     await callback.answer()
 
@@ -382,6 +476,8 @@ async def _render_sales_hub(message: Message) -> None:
         f"پلن‌های بدون سرویس: <b>{len([p for p in plans if int(p.id) not in mapped_plan_ids])}</b>",
         "",
         "نوع پنل از سرویس Rebecca گرفته می‌شود؛ هر پلن را به WireGuard/OpenVPN/... متصل کنید.",
+        "پلن حجمی و نامحدود را می‌توان هم‌زمان به یک سرویس Rebecca متصل کرد.",
+        "اگر هر دو مدل موجود باشند، مشتری ابتدا نوع پلن را انتخاب می‌کند.",
         "دسته زمانی از مدت خود پلن ساخته می‌شود و نیاز به تعریف دستی ندارد.",
     ]
     rows = [
@@ -393,6 +489,7 @@ async def _render_sales_hub(message: Message) -> None:
             await _button("سرویس‌های Rebecca", "rebecca_services", fallback="🔌"),
             await _button("حذف پلن", "sales_delete", fallback="🗑"),
         ],
+        [await _button("♾ سقف هر کاربر (پلن نامحدود)", "sales_unlimited_caps", fallback="⚖️")],
         [
             await _button(
                 f"دسته‌بندی زمانی: {'فعال' if grouping else 'غیرفعال'}",
