@@ -16,6 +16,7 @@ def _category():
     return SimpleNamespace(
         id=8, rebecca_service_id=41, name="Direct",
         description="",is_active=True,provider_enabled=True,
+        provider_name="Direct",
     )
 
 
