@@ -143,3 +143,88 @@ async def test_primary_catalog_creation_and_conversion_clears_cap(tmp_path,monke
             assert await cur.fetchone() == ("volume",None)
     with pytest.raises(ValueError,match="فقط برای پلن نامحدود"):
         await catalog.update_plan_field(new,"per_user_traffic_limit_bytes",100*1024**3)
+
+
+
+@pytest.mark.asyncio
+async def test_direct_admin_sees_existing_volume_and_unlimited_shortcut(monkeypatch):
+    from handlers import product_center as mod
+    cat = _category()
+    monkeypatch.setattr(mod.product_catalog, "get_category", AsyncMock(return_value=cat))
+    monkeypatch.setattr(mod.product_catalog, "plans_for_category", AsyncMock(return_value=_offers()))
+    monkeypatch.setattr(mod, "_button", AsyncMock(side_effect=_fake_button))
+    msg = SimpleNamespace(edit_text=AsyncMock())
+    await mod._category_detail(msg, 8)
+    args = msg.edit_text.await_args
+    assert "حجمی فعال: <b>1</b>" in args.args[0]
+    assert "نامحدود فعال: <b>1</b>" in args.args[0]
+    callbacks = [
+        b.callback_data for row in args.kwargs["reply_markup"].inline_keyboard
+        for b in row
+    ]
+    assert "pc:new:8" in callbacks
+    assert "pc:newunlimited:8" in callbacks
+
+
+@pytest.mark.asyncio
+async def test_direct_unlimited_shortcut_keeps_original_service_and_skips_volume(monkeypatch):
+    from handlers import product_center as mod
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "rebecca")
+    monkeypatch.setattr(mod, "_deny", AsyncMock(return_value=False))
+    monkeypatch.setattr(mod.product_catalog, "get_category", AsyncMock(return_value=_category()))
+    msg = SimpleNamespace(edit_text=AsyncMock())
+    callback = SimpleNamespace(
+        data="pc:newunlimited:8",
+        from_user=SimpleNamespace(id=9001), message=msg,
+        answer=AsyncMock(),
+    )
+    state = SimpleNamespace(
+        clear=AsyncMock(), update_data=AsyncMock(),
+        set_state=AsyncMock(),
+        get_data=AsyncMock(return_value={"pc_new_force_unlimited": True}),
+    )
+    await mod.product_center_new_unlimited(callback, state)
+    state.clear.assert_awaited_once()
+    state.update_data.assert_awaited_once_with(
+        pc_category_id=8,
+        pc_new_force_unlimited=True,
+        pc_new_traffic=None,
+        pc_new_per_user_cap=None,
+    )
+    assert state.set_state.await_args.args[0] == mod.ProductEditStates.create_name
+    assert "Direct" in msg.edit_text.await_args.args[0]
+    assert "پلن‌های حجمی فعلی حذف یا تغییر نمی‌کنند" in msg.edit_text.await_args.args[0]
+
+    new_price = SimpleNamespace(text="450000", answer=AsyncMock())
+    state.set_state.reset_mock()
+    await mod.product_new_price(new_price, state)
+    assert state.set_state.await_args.args[0] == mod.ProductEditStates.create_per_user_cap
+    assert "سقف حجم هر کاربر" in new_price.answer.await_args.args[0]
+    state.update_data.assert_any_await(pc_new_traffic=None)
+
+    state.set_state.reset_mock()
+    new_cap = SimpleNamespace(text="50", answer=AsyncMock())
+    await mod.product_new_per_user_cap(new_cap, state)
+    assert state.update_data.await_args.kwargs["pc_new_per_user_cap"] == 50 * 1024**3
+    assert state.set_state.await_args.args[0] == mod.ProductEditStates.create_days
+
+
+@pytest.mark.asyncio
+async def test_direct_unlimited_shortcut_refuses_disabled_rebecca_category(monkeypatch):
+    from handlers import product_center as mod
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "rebecca")
+    monkeypatch.setattr(mod, "_deny", AsyncMock(return_value=False))
+    cat = _category()
+    cat.is_active = False
+    monkeypatch.setattr(mod.product_catalog, "get_category", AsyncMock(return_value=cat))
+    callback = SimpleNamespace(
+        data="pc:newunlimited:8",
+        message=SimpleNamespace(edit_text=AsyncMock()),
+        from_user=SimpleNamespace(id=9001),
+        answer=AsyncMock(),
+    )
+    state = SimpleNamespace(clear=AsyncMock(), update_data=AsyncMock())
+    await mod.product_center_new_unlimited(callback, state)
+    callback.answer.assert_awaited_once()
+    state.update_data.assert_not_awaited()
+    callback.message.edit_text.assert_not_awaited()
