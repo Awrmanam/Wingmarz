@@ -26,7 +26,7 @@ post_buttons_router = Router(name="post_buttons")
 MAX_BUTTONS = 100
 CUSTOM_LINK_PREFIX = "customer_deeplink_v1_"
 CUSTOM_SLUG = re.compile(r"[a-z][a-z0-9_]{1,31}")
-CUSTOM_TARGET = re.compile(r"(?:service|plan)_[1-9]\\d*")
+CUSTOM_TARGET = re.compile(r"(?:service|plan)_[1-9]\d*")
 PUBLIC_POST = re.compile(r"https?://(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{4,31})/([1-9]\d*)(?:\?.*)?/?$")
 PRIVATE_POST = re.compile(r"https?://(?:www\.)?t\.me/c/([1-9]\d*)/([1-9]\d*)(?:\?.*)?/?$")
 
@@ -809,14 +809,86 @@ async def _open_direct_service_deeplink(message: Message, payload: str) -> None:
     )
 
 
+async def _open_direct_plan_deeplink(message: Message, plan_id: int) -> None:
+    """Open one public, active fixed-price plan without skipping payment/KYC."""
+    import config
+    from product_catalog import product_catalog
+    from service_marketplace_service import service_marketplace_service
+    from handlers.home_navigation import has_admin_account
+    from handlers.plan_storefront import _render_plan_detail
+
+    is_reseller = await has_admin_account(int(message.from_user.id))
+    source = "a" if is_reseller else "p"
+    draft = await message.answer("📦 مشاهده پلن")
+    if str(config.PANEL_PROVIDER or "").lower() == "rebecca":
+        plan = await db.get_plan_by_id(plan_id)
+        category = await product_catalog.category_for_plan(plan_id, active_only=True)
+        if (
+            plan and plan.is_active and category and category.is_active
+            and category.provider_enabled
+            and category.rebecca_service_id in service_marketplace_service.plan_service_ids(plan)
+        ):
+            await _render_plan_detail(draft, source, int(category.id), int(plan_id), None)
+            return
+    await draft.edit_text(
+        "این پلن دیگر برای فروش فعال نیست.",
+        reply_markup=_kb([[_btn("🛒 مشاهده پلن‌های موجود",
+                                 f"planmarket:root:{source}", "primary")]]),
+    )
+
+
+async def _custom_destination_for_start(message: Message, payload: str) -> str | None:
+    """Resolve an admin-managed alias; arbitrary callbacks can never be invoked."""
+    if not payload.startswith("go_"):
+        return payload
+    try:
+        slug = _custom_slug(payload[3:])
+    except ValueError:
+        return None
+    target = str(await db.get_setting(f"{CUSTOM_LINK_PREFIX}{slug}") or "").strip()
+    if not target:
+        return None
+    if target.startswith(("https://", "http://")):
+        try:
+            url = _validate_url(target)
+        except ValueError:
+            return None
+        await message.answer(
+            "🔗 <b>مقصد لینک</b>\n\nبرای باز کردن آدرس، دکمه زیر را انتخاب کن.",
+            reply_markup=_kb([[
+                InlineKeyboardButton(text="🌐 باز کردن مقصد", url=url),
+            ]]),
+        )
+        return ""  # Responded: Telegram does not allow forced external redirects.
+    if not _allowed_destination(target):
+        return None
+    return target
+
+
 @post_buttons_router.message(
     F.chat.type == "private",
-    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial|promax|service_[1-9]\d*)\s*$"),
+    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial|promax|support|service_[1-9]\d*|plan_[1-9]\d*|go_[a-z][a-z0-9_]{1,31})\s*$"),
 )
 async def channel_purchase_deeplink(message: Message, state: FSMContext):
     """Reuse the existing checkout callbacks and the protected Fastly storefront."""
     await state.clear()
     payload = (message.text or "").split()[-1]
+    resolved = await _custom_destination_for_start(message, payload)
+    if resolved == "":
+        return
+    if resolved is None:
+        return await message.answer(
+            "این لینک غیرفعال یا نامعتبر است. از /start وارد فروشگاه شو."
+        )
+    payload = resolved
+    if payload == "support":
+        from handlers.support_v2 import _render_support_home
+        draft = await message.answer("🎧 پشتیبانی")
+        await _render_support_home(draft, int(message.from_user.id))
+        return
+    if payload.startswith("plan_"):
+        await _open_direct_plan_deeplink(message, int(payload[5:]))
+        return
     if payload == "free_trial":
         from handlers.trial_ui_v2 import _render_root
         draft = await message.answer("🧪 انتخاب تست رایگان")
