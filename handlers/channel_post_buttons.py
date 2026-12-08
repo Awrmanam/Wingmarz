@@ -435,6 +435,63 @@ async def _style_prompt(message: Message):
     )
 
 
+async def _finish_post_button(state: FSMContext, message: Message, emoji=None) -> None:
+    data = await state.get_data()
+    buttons = list(data.get("buttons", []))
+    if len(buttons) >= MAX_BUTTONS:
+        return await message.answer("سقف ۱۰۰ دکمه پر شده است.")
+    if not data.get("pending_title") or not data.get("pending_url"):
+        return await message.answer("پیش‌نویس دکمه ناقص است.")
+    item = {
+        "title": data["pending_title"],
+        "url": data["pending_url"],
+        "style": data.get("pending_style"),
+    }
+    if emoji is not None:
+        item["emoji_id"] = style_engine.validate_custom_emoji_id(emoji.custom_emoji_id)
+        item["emoji_fallback"] = emoji.fallback_unicode
+        item["emoji_key"] = emoji.key
+    buttons.append(item)
+    await state.update_data(
+        buttons=buttons, pending_title=None, pending_url=None,
+        pending_style=None,
+    )
+    await state.set_state(None)
+    await _editor(message, state)
+
+
+async def _premium_button_picker(message: Message, state: FSMContext, page: int = 0):
+    """Show only the owner's enabled registered Premium Emoji library."""
+    emojis = [item for item in await style_engine.list_emojis() if item.enabled]
+    if not emojis:
+        await _finish_post_button(state, message)
+        return
+    page_size = 8
+    pages = max(1, (len(emojis) + page_size - 1) // page_size)
+    page = max(0, min(page, pages - 1))
+    rows = []
+    for item in emojis[page * page_size:(page + 1) * page_size]:
+        rows.append([
+            _btn(f"{item.fallback_unicode} {item.key[:28]}", f"pb:emoji:pick:{item.id}")
+        ])
+    nav = []
+    if page:
+        nav.append(_btn("⬅️ قبلی", f"pb:emoji:page:{page-1}"))
+    if page + 1 < pages:
+        nav.append(_btn("بعدی ➡️", f"pb:emoji:page:{page+1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([_btn("⚪ بدون ایموجی پرمیوم", "pb:emoji:skip")])
+    rows.append([_btn("↩️ بازگشت", "pb:editor")])
+    await message.answer(
+        "✨ <b>ایموجی پرمیوم دکمه</b>\n\n"
+        "یکی از ایموجی‌های ثبت‌شده در کتابخانه ربات را انتخاب کن، "
+        "یا بدون ایموجی ادامه بده.\n"
+        f"صفحه {page+1} از {pages}",
+        reply_markup=_kb(rows),
+    )
+
+
 @post_buttons_router.callback_query(F.data.startswith("pb:style:"))
 async def post_style(callback: CallbackQuery, state: FSMContext):
     if not _owner(callback):
@@ -445,14 +502,48 @@ async def post_style(callback: CallbackQuery, state: FSMContext):
     style = callback.data.rsplit(":", 1)[-1]
     if style not in ("primary", "success", "default"):
         return await callback.answer("رنگ نامعتبر.", show_alert=True)
-    buttons = list(data.get("buttons", []))
-    if len(buttons) >= MAX_BUTTONS:
+    if len(data.get("buttons", [])) >= MAX_BUTTONS:
         return await callback.answer("تعداد دکمه‌ها به سقف رسید.", show_alert=True)
-    buttons.append({"title": data["pending_title"], "url": data["pending_url"],
-                    "style": None if style == "default" else style})
-    await state.update_data(buttons=buttons, pending_title=None, pending_url=None)
-    await state.set_state(None)
-    await _editor(callback.message, state)
+    await state.update_data(pending_style=None if style == "default" else style)
+    await _premium_button_picker(callback.message, state)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("pb:emoji:page:"))
+async def post_premium_emoji_page(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    data = await state.get_data()
+    if not data.get("pending_title") or not data.get("pending_url"):
+        return await callback.answer("پیش‌نویس دکمه وجود ندارد.", show_alert=True)
+    try:
+        page = int(str(callback.data).rsplit(":", 1)[-1])
+    except ValueError:
+        return await callback.answer("صفحه نامعتبر است.", show_alert=True)
+    await _premium_button_picker(callback.message, state, page)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("pb:emoji:pick:"))
+async def post_premium_emoji_pick(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    try:
+        emoji_id = int(str(callback.data).rsplit(":", 1)[-1])
+    except ValueError:
+        return await callback.answer("ایموجی نامعتبر است.", show_alert=True)
+    item = await style_engine.get_emoji_by_id(emoji_id)
+    if item is None or not item.enabled:
+        return await callback.answer("این ایموجی در کتابخانه غیرفعال است.", show_alert=True)
+    await _finish_post_button(state, callback.message, emoji=item)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data == "pb:emoji:skip")
+async def post_premium_emoji_skip(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    await _finish_post_button(state, callback.message)
     await callback.answer()
 
 
