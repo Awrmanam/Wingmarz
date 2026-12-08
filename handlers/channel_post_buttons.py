@@ -26,7 +26,7 @@ post_buttons_router = Router(name="post_buttons")
 MAX_BUTTONS = 100
 CUSTOM_LINK_PREFIX = "customer_deeplink_v1_"
 CUSTOM_SLUG = re.compile(r"[a-z][a-z0-9_]{1,31}")
-CUSTOM_TARGET = re.compile(r"(?:service|plan)_[1-9]\d*")
+CUSTOM_TARGET = re.compile(r"(?:service|plan|trialcfg|trialpanel)_[1-9]\d*")
 PUBLIC_POST = re.compile(r"https?://(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{4,31})/([1-9]\d*)(?:\?.*)?/?$")
 PRIVATE_POST = re.compile(r"https?://(?:www\.)?t\.me/c/([1-9]\d*)/([1-9]\d*)(?:\?.*)?/?$")
 
@@ -538,14 +538,20 @@ async def _validate_destination_for_sale(value: str) -> str:
     if not _allowed_destination(raw):
         raise ValueError(
             "مقصد باید service_ID، plan_ID، buy_reseller، buy_fastly، "
-            "free_trial، support یا لینک کامل https باشد."
+            "free_trial، support، trialcfg_ID، trialpanel_ID یا لینک کامل https باشد."
         )
-    if raw.startswith(("service_", "plan_")):
+    if raw.startswith(("service_", "plan_", "trialcfg_", "trialpanel_")):
         import config
         if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
             raise ValueError("لینک مستقیم پلن/سرویس فقط در Rebecca فعال است.")
         from product_catalog import product_catalog
-        if raw.startswith("service_"):
+        if raw.startswith(("trialcfg_", "trialpanel_")):
+            trial_type = "config" if raw.startswith("trialcfg_") else "panel"
+            catalog_id = int(raw.split("_", 1)[1])
+            record = await _trial_target(catalog_id, trial_type)
+            if record is None:
+                raise ValueError("تست این پنل فعال نیست یا در دسترس نیست.")
+        elif raw.startswith("service_"):
             category_id = int(raw[8:])
             categories = await product_catalog.categories(
                 active_only=True, sellable_only=True,
@@ -564,6 +570,69 @@ async def _validate_destination_for_sale(value: str) -> str:
             if not category or not category.provider_enabled:
                 raise ValueError("این پلن به سرویس فعال برای فروش متصل نیست.")
     return raw
+
+
+async def _trial_target(catalog_id: int, trial_type: str):
+    """Use only the central Rebecca trial catalog and enabled trial switches."""
+    import config
+    from product_catalog import product_catalog
+    from service_marketplace_service import service_marketplace_service
+
+    if trial_type not in {"config", "panel"}:
+        return None
+    if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
+        return None
+    service = next(
+        (item for item in await service_marketplace_service.trial_services(trial_type)
+         if int(item.id) == int(catalog_id)),
+        None,
+    )
+    if service is None:
+        return None
+    category = await product_catalog.get_category_by_service(service.rebecca_service_id)
+    if not category or not category.is_active or not category.provider_enabled:
+        return None
+    if trial_type == "panel":
+        from trial_experience_service import trial_experience_service
+        settings = await trial_experience_service.get_panel_trial_settings()
+    else:
+        from operations_service import operations_service
+        settings = await operations_service.get_trial_settings()
+    if not settings.get("enabled"):
+        return None
+    return service, category
+
+
+async def _open_direct_trial_deeplink(message: Message, payload: str) -> None:
+    """Open scoped trial confirmation, never issue from /start automatically."""
+    trial_type = "config" if payload.startswith("trialcfg_") else "panel"
+    try:
+        catalog_id = int(payload.split("_",1)[1])
+    except (ValueError, TypeError, IndexError):
+        return await message.answer("لینک تست نامعتبر است.")
+    target = await _trial_target(catalog_id, trial_type)
+    from handlers.home_navigation import has_admin_account
+    home = ("back_to_admin_main" if await has_admin_account(int(message.from_user.id))
+            else "public_back_main")
+    if target is None:
+        return await message.answer(
+            "⛔ تست این پنل فعلاً فعال نیست یا پنل از دسترس خارج شده.",
+            reply_markup=_kb([[_btn("🧪 انتخاب سایر تست‌ها", "trialv2:root")]]),
+        )
+    service, category = target
+    callback = (f"trialv2:cfg:{catalog_id}" if trial_type == "config"
+                else f"trialv2:panel:{catalog_id}")
+    title = "کانفیگ رایگان" if trial_type == "config" else "نمایندگی آزمایشی"
+    await message.answer(
+        f"🧪 <b>{title}</b>\n\n"
+        f"سرویس: <b>{escape(category.name)}</b>\n\n"
+        "برای ادامه، دکمه زیر را انتخاب کن. محدودیت‌های تست و "
+        "زمان انتظار قبلی همچنان اعمال می‌شوند.",
+        reply_markup=_kb([
+            [_btn(f"✅ ادامه تست {title}", callback, "success")],
+            [_btn("⬅️ صفحه اصلی", home)],
+        ]),
+    )
 
 
 @post_buttons_router.message(Command("linkadd"), F.chat.type == "private")
@@ -630,6 +699,8 @@ async def custom_links_menu(message: Message):
         reply_markup=_kb([
             [_btn("🔌 انتخاب سرویس", "dl:cats")],
             [_btn("📦 انتخاب پلن مشخص", "dl:plans")],
+            [_btn("🧪 لینک تست کانفیگ هر پنل", "dl:trial:config")],
+            [_btn("🧩 لینک تست نمایندگی هر پنل", "dl:trial:panel")],
         ]),
     )
 
@@ -665,6 +736,72 @@ async def deep_link_admin_menu(callback: CallbackQuery):
         await _link_admin_categories(
             callback.message, selecting_plan=callback.data == "dl:plans",
         )
+    await callback.answer()
+
+
+async def _trial_links_picker(message: Message, trial_type: str, *, editor: bool = False):
+    from service_marketplace_service import service_marketplace_service
+    from product_catalog import product_catalog
+    import config
+    if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
+        return await message.edit_text("این بخش فقط برای پنل Rebecca در دسترس است.")
+    services = await service_marketplace_service.trial_services(trial_type)
+    rows = []
+    for service in services:
+        target = await _trial_target(int(service.id), trial_type)
+        if target is None:
+            continue
+        category = target[1]
+        cb = (f"pb:trialpick:{trial_type}:{int(service.id)}" if editor else
+              f"dl:triallink:{trial_type}:{int(service.id)}")
+        rows.append([_btn(f"🧪 {category.name[:36]}", cb)])
+        if len(rows) >= 45:
+            break
+    back = "pb:editor" if editor else "dl:home"
+    rows.append([_btn("⬅️ بازگشت", back)])
+    await message.edit_text(
+        ("🧪 تست کانفیگ" if trial_type == "config" else "🧩 تست نمایندگی")
+        + "\n\nپنل دارای تست فعال را انتخاب کن:"
+        + ("\n\nپنل واجد شرایطی پیدا نشد." if len(rows) == 1 else ""),
+        reply_markup=_kb(rows),
+    )
+
+
+@post_buttons_router.callback_query(F.data.startswith("dl:trial:"))
+async def deep_link_trial_picker(callback: CallbackQuery):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    trial_type = str(callback.data or "").split(":")[-1]
+    if trial_type not in {"config", "panel"}:
+        return await callback.answer("نوع تست نامعتبر است.", show_alert=True)
+    await _trial_links_picker(callback.message, trial_type)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("dl:triallink:"))
+async def deep_link_trial_service(callback: CallbackQuery):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    parts = str(callback.data or "").split(":")
+    if len(parts) != 4 or parts[2] not in {"config", "panel"}:
+        return await callback.answer("تست نامعتبر است.", show_alert=True)
+    try:
+        catalog_id = int(parts[3])
+    except ValueError:
+        return await callback.answer("پنل نامعتبر است.", show_alert=True)
+    target = await _trial_target(catalog_id, parts[2])
+    if not target:
+        return await callback.answer("تست این پنل فعلاً فعال نیست.", show_alert=True)
+    username = await _bot_username(callback.message)
+    slug = f"trialcfg_{catalog_id}" if parts[2] == "config" else f"trialpanel_{catalog_id}"
+    url = _link_url(username, slug)
+    await callback.message.edit_text(
+        f"🧪 <b>{escape(target[1].name)}</b>\n"
+        f"لینک تست {'کانفیگ' if parts[2]=='config' else 'نمایندگی'}:\n\n"
+        f"<code>{escape(url)}</code>\n\n"
+        f"نام دلخواه برای لینک:\n<code>/linkadd mytrial {slug}</code>",
+        reply_markup=_kb([[_btn("⬅️ پنل‌های تست", f"dl:trial:{parts[2]}")]]),
+    )
     await callback.answer()
 
 
@@ -867,7 +1004,7 @@ async def _custom_destination_for_start(message: Message, payload: str) -> str |
 
 @post_buttons_router.message(
     F.chat.type == "private",
-    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial|promax|support|service_[1-9]\d*|plan_[1-9]\d*|go_[a-z][a-z0-9_]{1,31})\s*$"),
+    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial|promax|support|service_[1-9]\d*|plan_[1-9]\d*|trialcfg_[1-9]\d*|trialpanel_[1-9]\d*|go_[a-z][a-z0-9_]{1,31})\s*$"),
 )
 async def channel_purchase_deeplink(message: Message, state: FSMContext):
     """Reuse the existing checkout callbacks and the protected Fastly storefront."""
@@ -881,6 +1018,9 @@ async def channel_purchase_deeplink(message: Message, state: FSMContext):
             "این لینک غیرفعال یا نامعتبر است. از /start وارد فروشگاه شو."
         )
     payload = resolved
+    if payload.startswith(("trialcfg_", "trialpanel_")):
+        await _open_direct_trial_deeplink(message, payload)
+        return
     if payload == "support":
         from handlers.support_v2 import _render_support_home
         draft = await message.answer("🎧 پشتیبانی")
