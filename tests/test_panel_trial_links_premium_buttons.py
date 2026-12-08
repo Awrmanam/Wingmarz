@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from aiogram.types import InlineKeyboardButton
 import pytest
 
 import config
@@ -196,6 +197,9 @@ async def test_premium_emoji_picker_selects_library_item_and_renders_icon(monkey
                         AsyncMock(return_value=[_emoji(1),_emoji(2,enabled=False)]))
     monkeypatch.setattr(mod.style_engine,"get_emoji_by_id",
                         AsyncMock(return_value=_emoji(1)))
+    monkeypatch.setattr(mod.style_engine,"styled_button",
+                        AsyncMock(side_effect=lambda text, **kw: InlineKeyboardButton(
+                            text=text, callback_data=kw["callback_data"])))
     state=FakeState({
         "buttons":[],"pending_title":"تست مستقیم","pending_url":"trialcfg_4",
         "pending_style":"primary",
