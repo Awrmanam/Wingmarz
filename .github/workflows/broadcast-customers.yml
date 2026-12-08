@@ -9,6 +9,7 @@ on:
       - feature/rebecca-unlimited-coexist-per-user-cap-20261208
       - fix/direct-unlimited-same-service-20261208
       - feature/direct-promax-deeplink-20261209
+      - feature/custom-destination-links-20261209
   pull_request:
     branches:
       - feature/fastly-clean-storefront-20261202
