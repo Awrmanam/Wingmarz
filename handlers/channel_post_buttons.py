@@ -780,7 +780,7 @@ async def custom_link_add(message: Message):
         return await message.answer(
             "🔗 فرمت ساخت لینک:\n<code>/linkadd winter plan_42</code>\n\n"
             "مقصد می‌تواند service_ID، plan_ID، buy_reseller، buy_fastly، "
-            "free_trial، support یا آدرس کامل https باشد."
+            "free_trial، support، trialcfg_ID، trialpanel_ID یا آدرس کامل https باشد."
         )
     try:
         slug = _custom_slug(parts[1])
@@ -880,13 +880,20 @@ async def _trial_links_picker(message: Message, trial_type: str, *, editor: bool
     import config
     if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
         return await message.edit_text("این بخش فقط برای پنل Rebecca در دسترس است.")
-    services = await service_marketplace_service.trial_services(trial_type)
+    from product_catalog import product_catalog
+    if trial_type == "panel":
+        from trial_experience_service import trial_experience_service
+        settings = await trial_experience_service.get_panel_trial_settings()
+    else:
+        from operations_service import operations_service
+        settings = await operations_service.get_trial_settings()
+    services = (await service_marketplace_service.trial_services(trial_type)
+                if settings.get("enabled") else [])
     rows = []
     for service in services:
-        target = await _trial_target(int(service.id), trial_type)
-        if target is None:
+        category = await product_catalog.get_category_by_service(service.rebecca_service_id)
+        if not category or not category.is_active or not category.provider_enabled:
             continue
-        category = target[1]
         cb = (f"pb:trialpick:{trial_type}:{int(service.id)}" if editor else
               f"dl:triallink:{trial_type}:{int(service.id)}")
         rows.append([_btn(f"🧪 {category.name[:36]}", cb)])
