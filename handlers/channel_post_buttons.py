@@ -499,9 +499,78 @@ async def post_cancel(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+def _promax_category_candidates(categories) -> list:
+    """Resolve the public ProMax alias without leaking unpublished products."""
+    def normalized(value: str) -> str:
+        # Handles ProMax, Pro Max, Pro-Max, and Persian پرو مکس.
+        return re.sub(r"[\W_]+", "", str(value or "").casefold(), flags=re.UNICODE)
+    matches = [
+        item for item in categories
+        if "promax" in normalized(item.name)
+        or "پرومکس" in normalized(item.name)
+    ]
+    exact = [item for item in matches
+             if normalized(item.name) in {"promax", "پرومکس"}]
+    return exact or matches
+
+
+async def _open_direct_service_deeplink(message: Message, payload: str) -> None:
+    """Select a public sellable category, then reuse the existing KYC checkout."""
+    import config
+    from product_catalog import product_catalog
+    from handlers.home_navigation import has_admin_account
+    from handlers.plan_storefront import _render_category, _render_storefront
+
+    is_reseller = await has_admin_account(int(message.from_user.id))
+    source = "a" if is_reseller else "p"
+    draft = await message.answer("🛒 انتخاب پلن نمایندگی")
+
+    if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
+        await draft.edit_text(
+            "خرید مستقیم این سرویس در این پنل فعال نیست.",
+            reply_markup=_kb([[_btn("🛒 مشاهده پلن‌ها",
+                                     "admin_buy_reseller" if is_reseller
+                                     else "public_buy_reseller", "primary")]]),
+        )
+        return
+
+    categories = await product_catalog.categories(
+        active_only=True, sellable_only=True,
+    )
+    if payload == "promax":
+        matches = _promax_category_candidates(categories)
+    else:
+        try:
+            requested_id = int(payload.removeprefix("service_"))
+        except (ValueError, TypeError):
+            requested_id = -1
+        matches = [item for item in categories if int(item.id) == requested_id]
+
+    if len(matches) == 1:
+        await _render_category(draft, source, int(matches[0].id))
+        return
+    if len(matches) > 1:
+        # A store may have several ProMax variants. Keep the promised deep
+        # link scoped to ProMax rather than guessing which to sell.
+        rows = [[_btn(f"🛒 {item.name}", f"planmarket:c:{source}:{item.id}")]
+                for item in matches]
+        rows.append([_btn("⬅️ همه سرویس‌ها", f"planmarket:root:{source}")])
+        await draft.edit_text(
+            "🛒 <b>پلن‌های ProMax</b>\n\nمدل موردنظر را انتخاب کن.",
+            reply_markup=_kb(rows),
+        )
+        return
+    # Disabled, deleted or unsellable categories are never exposed via deep link.
+    await draft.edit_text(
+        "این سرویس در حال حاضر پلن فعالی برای فروش ندارد.",
+        reply_markup=_kb([[_btn("🛒 مشاهده سایر سرویس‌ها",
+                                 f"planmarket:root:{source}", "primary")]]),
+    )
+
+
 @post_buttons_router.message(
     F.chat.type == "private",
-    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial)\s*$"),
+    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial|promax|service_[1-9]\d*)\s*$"),
 )
 async def channel_purchase_deeplink(message: Message, state: FSMContext):
     """Reuse the existing checkout callbacks and the protected Fastly storefront."""
@@ -516,6 +585,9 @@ async def channel_purchase_deeplink(message: Message, state: FSMContext):
         from handlers.fastly_store import _home
         draft = await message.answer("🌐 فروشگاه اکانت Fastly")
         await _home(draft)
+        return
+    if payload == "promax" or payload.startswith("service_"):
+        await _open_direct_service_deeplink(message, payload)
         return
     # Use the same entry point as the ordinary "خرید پنل نمایندگی"
     # button. Never dump all active plans into a single Telegram message:
