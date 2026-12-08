@@ -20,6 +20,7 @@ from aiogram.types import (
 
 from authorization import is_staff
 from database import db
+from style_engine import style_engine
 
 logger = logging.getLogger(__name__)
 post_buttons_router = Router(name="post_buttons")
@@ -105,8 +106,18 @@ def _keyboard_for_post(buttons, username, columns=1):
             url = f"https://t.me/{username}?start=buy_fastly"
         elif url == "trial":
             url = f"https://t.me/{username}?start=free_trial"
+        elif re.fullmatch(r"(?:trialcfg|trialpanel)_[1-9]\d*", str(url)):
+            url = f"https://t.me/{username}?start={url}"
+        icon_id = item.get("emoji_id")
+        fallback = item.get("emoji_fallback") or ""
+        title = item["title"]
+        extra = {}
+        if icon_id and style_engine.inline_button_supports_custom_icon():
+            extra["icon_custom_emoji_id"] = style_engine.validate_custom_emoji_id(icon_id)
+        elif fallback:
+            title = f"{fallback} {title}"
         current.append(InlineKeyboardButton(
-            text=item["title"], url=url, style=item.get("style") or None
+            text=title, url=url, style=item.get("style") or None, **extra
         ))
         if len(current) == columns:
             rows.append(current)
@@ -139,7 +150,10 @@ async def _editor(message: Message, state: FSMContext, *, edit=False):
     lines = ["🔗 مدیریت دکمه‌های پست", "", f"تعداد: {len(buttons)} | چیدمان: {columns} در هر ردیف"]
     for idx, item in enumerate(buttons, 1):
         dest = {"reseller": "خرید نمایندگی", "fastly": "خرید Fastly", "trial": "تست رایگان"}.get(item["url"], "لینک")
-        lines.append(f"{idx}. {escape(item['title'])} — {dest}")
+        if str(item["url"]).startswith(("trialcfg_", "trialpanel_")):
+            dest = "تست پنل مشخص"
+        emoji_hint = f" {item.get('emoji_fallback') or '✨'}" if item.get("emoji_id") else ""
+        lines.append(f"{idx}. {escape(item['title'])}{emoji_hint} — {dest}")
     if not buttons:
         lines.append("هنوز دکمه‌ای اضافه نشده.")
     if not data.get("markup_known"):
@@ -210,7 +224,8 @@ async def post_target(message: Message, state: FSMContext):
                 if button.url:
                     try:
                         found.append({"title": button.text, "url": _validate_url(button.url),
-                                      "style": button.style})
+                                      "style": button.style,
+                                      "emoji_id": getattr(button, "icon_custom_emoji_id", None)})
                     except ValueError:
                         continue
         return found
@@ -338,6 +353,8 @@ async def post_title(message: Message, state: FSMContext):
             [_btn("🛒 خرید نمایندگی", "pb:destination:reseller", "primary")],
             [_btn("🌐 خرید اکانت Fastly", "pb:destination:fastly", "primary")],
             [_btn("🧪 دریافت تست رایگان", "pb:destination:trial", "primary")],
+            [_btn("🧪 تست کانفیگ یک پنل", "pb:destination:trialcfg", "primary")],
+            [_btn("🧩 تست نمایندگی یک پنل", "pb:destination:trialpanel", "primary")],
             [_btn("🔗 لینک دلخواه / میرزا", "pb:destination:external")],
             [_btn("🔙 بازگشت", "pb:editor")],
         ])
@@ -352,7 +369,12 @@ async def post_destination(callback: CallbackQuery, state: FSMContext):
     if not data.get("pending_title"):
         return await callback.answer("اول عنوان را انتخاب کن.", show_alert=True)
     destination = callback.data.rsplit(":", 1)[-1]
-    if destination == "external":
+    if destination in {"trialcfg", "trialpanel"}:
+        await _trial_links_picker(
+            callback.message, "config" if destination == "trialcfg" else "panel",
+            editor=True,
+        )
+    elif destination == "external":
         await state.set_state(PostButtonStates.url)
         await callback.message.answer(
             "لینک کامل دکمه را بفرست، مثلا https://t.me/your_bot",
@@ -363,6 +385,28 @@ async def post_destination(callback: CallbackQuery, state: FSMContext):
             return await callback.answer("مسیر نامعتبر است.", show_alert=True)
         await state.update_data(pending_url=destination)
         await _style_prompt(callback.message)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("pb:trialpick:"))
+async def post_trial_pick(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    data = await state.get_data()
+    if not data.get("pending_title"):
+        return await callback.answer("ابتدا عنوان دکمه را انتخاب کن.", show_alert=True)
+    parts = str(callback.data or "").split(":")
+    if len(parts) != 4 or parts[2] not in {"config", "panel"}:
+        return await callback.answer("نوع تست نامعتبر است.", show_alert=True)
+    try:
+        catalog_id = int(parts[3])
+    except ValueError:
+        return await callback.answer("پنل نامعتبر است.", show_alert=True)
+    if not await _trial_target(catalog_id, parts[2]):
+        return await callback.answer("تست این پنل دیگر فعال نیست.", show_alert=True)
+    slug = f"trialcfg_{catalog_id}" if parts[2]=="config" else f"trialpanel_{catalog_id}"
+    await state.update_data(pending_url=slug)
+    await _style_prompt(callback.message)
     await callback.answer()
 
 
