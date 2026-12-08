@@ -7,6 +7,7 @@ on:
       - feature/broadcast-forward-and-segments-20261205
       - fix/broadcast-direct-command-20261208
       - feature/rebecca-unlimited-coexist-per-user-cap-20261208
+      - fix/direct-unlimited-same-service-20261208
   pull_request:
     branches:
       - feature/fastly-clean-storefront-20261202
