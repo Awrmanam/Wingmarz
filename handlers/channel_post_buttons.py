@@ -472,7 +472,11 @@ async def _premium_button_picker(message: Message, state: FSMContext, page: int 
     rows = []
     for item in emojis[page * page_size:(page + 1) * page_size]:
         rows.append([
-            _btn(f"{item.fallback_unicode} {item.key[:28]}", f"pb:emoji:pick:{item.id}")
+            await style_engine.styled_button(
+                item.key[:28], icon_key=item.key,
+                fallback=item.fallback_unicode,
+                callback_data=f"pb:emoji:pick:{item.id}",
+            )
         ])
     nav = []
     if page:
