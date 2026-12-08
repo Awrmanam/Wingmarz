@@ -1,9 +1,14 @@
+import logging
 import re
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import EditMessageText, SendMessage
 from typing import Any, Optional
 
 from .text_utils import convert_markdown_bold_to_html
+
+
+logger = logging.getLogger(__name__)
 
 
 _HTML_TAG_RE = re.compile(r"</?(?:b|strong|i|em|u|ins|s|strike|del|span|tg-spoiler|a|code|pre|blockquote|tg-emoji)(?:\s[^>]*)?>", re.IGNORECASE)
@@ -48,6 +53,25 @@ def _is_unchanged_message_edit(method: Any, error: TelegramBadRequest) -> bool:
     return (
         type(method).__name__ in _IDEMPOTENT_EDIT_METHODS
         and "message is not modified" in str(getattr(error, "message", error)).lower()
+    )
+
+
+def _photo_to_text_navigation(method: Any, error: TelegramBadRequest) -> bool:
+    """Identify only the exact Telegram failure for text edits of media messages.
+
+    This fallback is deliberately limited to private numeric chat IDs. Inline,
+    group and channel edits must not be changed into new, potentially visible
+    messages. Other BadRequest failures still propagate to error handlers.
+    """
+    chat_id = getattr(method, "chat_id", None)
+    return (
+        isinstance(method, EditMessageText)
+        and isinstance(chat_id, int)
+        and chat_id > 0
+        and getattr(method, "message_id", None) is not None
+        and not getattr(method, "inline_message_id", None)
+        and "there is no text in the message to edit"
+        in str(getattr(error, "message", error)).lower()
     )
 
 
@@ -202,4 +226,24 @@ class BoldFixBot(Bot):
                 # An edit may normally return Message|True; our callers only
                 # use it for navigation, so return a benign inline-edit ACK.
                 return True
+            if _photo_to_text_navigation(method, exc):
+                # Test QR cards and other photo messages can contain callbacks
+                # into text-only screens. Telegram cannot edit a photo as text:
+                # show the requested screen in a NEW private message instead.
+                # Keep the original media/keyboard (including trial links).
+                logger.info(
+                    "Private navigation from media to text: chat=%s message=%s",
+                    method.chat_id, method.message_id,
+                )
+                fallback = SendMessage(
+                    chat_id=method.chat_id,
+                    text=method.text,
+                    parse_mode=method.parse_mode,
+                    entities=method.entities,
+                    link_preview_options=method.link_preview_options,
+                    reply_markup=method.reply_markup,
+                )
+                # Send directly through Bot once: the original edit has already
+                # been normalized/styled by this interceptor.
+                return await super().__call__(fallback, *args, **kwargs)
             raise
