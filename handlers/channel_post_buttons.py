@@ -20,13 +20,14 @@ from aiogram.types import (
 
 from authorization import is_staff
 from database import db
+from style_engine import style_engine
 
 logger = logging.getLogger(__name__)
 post_buttons_router = Router(name="post_buttons")
 MAX_BUTTONS = 100
 CUSTOM_LINK_PREFIX = "customer_deeplink_v1_"
 CUSTOM_SLUG = re.compile(r"[a-z][a-z0-9_]{1,31}")
-CUSTOM_TARGET = re.compile(r"(?:service|plan)_[1-9]\d*")
+CUSTOM_TARGET = re.compile(r"(?:service|plan|trialcfg|trialpanel)_[1-9]\d*")
 PUBLIC_POST = re.compile(r"https?://(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{4,31})/([1-9]\d*)(?:\?.*)?/?$")
 PRIVATE_POST = re.compile(r"https?://(?:www\.)?t\.me/c/([1-9]\d*)/([1-9]\d*)(?:\?.*)?/?$")
 
@@ -105,8 +106,18 @@ def _keyboard_for_post(buttons, username, columns=1):
             url = f"https://t.me/{username}?start=buy_fastly"
         elif url == "trial":
             url = f"https://t.me/{username}?start=free_trial"
+        elif re.fullmatch(r"(?:trialcfg|trialpanel)_[1-9]\d*", str(url)):
+            url = f"https://t.me/{username}?start={url}"
+        icon_id = item.get("emoji_id")
+        fallback = item.get("emoji_fallback") or ""
+        title = item["title"]
+        extra = {}
+        if icon_id and style_engine.inline_button_supports_custom_icon():
+            extra["icon_custom_emoji_id"] = style_engine.validate_custom_emoji_id(icon_id)
+        elif fallback:
+            title = f"{fallback} {title}"
         current.append(InlineKeyboardButton(
-            text=item["title"], url=url, style=item.get("style") or None
+            text=title, url=url, style=item.get("style") or None, **extra
         ))
         if len(current) == columns:
             rows.append(current)
@@ -139,7 +150,10 @@ async def _editor(message: Message, state: FSMContext, *, edit=False):
     lines = ["🔗 مدیریت دکمه‌های پست", "", f"تعداد: {len(buttons)} | چیدمان: {columns} در هر ردیف"]
     for idx, item in enumerate(buttons, 1):
         dest = {"reseller": "خرید نمایندگی", "fastly": "خرید Fastly", "trial": "تست رایگان"}.get(item["url"], "لینک")
-        lines.append(f"{idx}. {escape(item['title'])} — {dest}")
+        if str(item["url"]).startswith(("trialcfg_", "trialpanel_")):
+            dest = "تست پنل مشخص"
+        emoji_hint = f" {item.get('emoji_fallback') or '✨'}" if item.get("emoji_id") else ""
+        lines.append(f"{idx}. {escape(item['title'])}{emoji_hint} — {dest}")
     if not buttons:
         lines.append("هنوز دکمه‌ای اضافه نشده.")
     if not data.get("markup_known"):
@@ -210,7 +224,8 @@ async def post_target(message: Message, state: FSMContext):
                 if button.url:
                     try:
                         found.append({"title": button.text, "url": _validate_url(button.url),
-                                      "style": button.style})
+                                      "style": button.style,
+                                      "emoji_id": getattr(button, "icon_custom_emoji_id", None)})
                     except ValueError:
                         continue
         return found
@@ -338,6 +353,8 @@ async def post_title(message: Message, state: FSMContext):
             [_btn("🛒 خرید نمایندگی", "pb:destination:reseller", "primary")],
             [_btn("🌐 خرید اکانت Fastly", "pb:destination:fastly", "primary")],
             [_btn("🧪 دریافت تست رایگان", "pb:destination:trial", "primary")],
+            [_btn("🧪 تست کانفیگ یک پنل", "pb:destination:trialcfg", "primary")],
+            [_btn("🧩 تست نمایندگی یک پنل", "pb:destination:trialpanel", "primary")],
             [_btn("🔗 لینک دلخواه / میرزا", "pb:destination:external")],
             [_btn("🔙 بازگشت", "pb:editor")],
         ])
@@ -352,7 +369,12 @@ async def post_destination(callback: CallbackQuery, state: FSMContext):
     if not data.get("pending_title"):
         return await callback.answer("اول عنوان را انتخاب کن.", show_alert=True)
     destination = callback.data.rsplit(":", 1)[-1]
-    if destination == "external":
+    if destination in {"trialcfg", "trialpanel"}:
+        await _trial_links_picker(
+            callback.message, "config" if destination == "trialcfg" else "panel",
+            editor=True,
+        )
+    elif destination == "external":
         await state.set_state(PostButtonStates.url)
         await callback.message.answer(
             "لینک کامل دکمه را بفرست، مثلا https://t.me/your_bot",
@@ -363,6 +385,28 @@ async def post_destination(callback: CallbackQuery, state: FSMContext):
             return await callback.answer("مسیر نامعتبر است.", show_alert=True)
         await state.update_data(pending_url=destination)
         await _style_prompt(callback.message)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("pb:trialpick:"))
+async def post_trial_pick(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    data = await state.get_data()
+    if not data.get("pending_title"):
+        return await callback.answer("ابتدا عنوان دکمه را انتخاب کن.", show_alert=True)
+    parts = str(callback.data or "").split(":")
+    if len(parts) != 4 or parts[2] not in {"config", "panel"}:
+        return await callback.answer("نوع تست نامعتبر است.", show_alert=True)
+    try:
+        catalog_id = int(parts[3])
+    except ValueError:
+        return await callback.answer("پنل نامعتبر است.", show_alert=True)
+    if not await _trial_target(catalog_id, parts[2]):
+        return await callback.answer("تست این پنل دیگر فعال نیست.", show_alert=True)
+    slug = f"trialcfg_{catalog_id}" if parts[2]=="config" else f"trialpanel_{catalog_id}"
+    await state.update_data(pending_url=slug)
+    await _style_prompt(callback.message)
     await callback.answer()
 
 
@@ -391,6 +435,67 @@ async def _style_prompt(message: Message):
     )
 
 
+async def _finish_post_button(state: FSMContext, message: Message, emoji=None) -> None:
+    data = await state.get_data()
+    buttons = list(data.get("buttons", []))
+    if len(buttons) >= MAX_BUTTONS:
+        return await message.answer("سقف ۱۰۰ دکمه پر شده است.")
+    if not data.get("pending_title") or not data.get("pending_url"):
+        return await message.answer("پیش‌نویس دکمه ناقص است.")
+    item = {
+        "title": data["pending_title"],
+        "url": data["pending_url"],
+        "style": data.get("pending_style"),
+    }
+    if emoji is not None:
+        item["emoji_id"] = style_engine.validate_custom_emoji_id(emoji.custom_emoji_id)
+        item["emoji_fallback"] = emoji.fallback_unicode
+        item["emoji_key"] = emoji.key
+    buttons.append(item)
+    await state.update_data(
+        buttons=buttons, pending_title=None, pending_url=None,
+        pending_style=None,
+    )
+    await state.set_state(None)
+    await _editor(message, state)
+
+
+async def _premium_button_picker(message: Message, state: FSMContext, page: int = 0):
+    """Show only the owner's enabled registered Premium Emoji library."""
+    emojis = [item for item in await style_engine.list_emojis() if item.enabled]
+    if not emojis:
+        await _finish_post_button(state, message)
+        return
+    page_size = 8
+    pages = max(1, (len(emojis) + page_size - 1) // page_size)
+    page = max(0, min(page, pages - 1))
+    rows = []
+    for item in emojis[page * page_size:(page + 1) * page_size]:
+        rows.append([
+            await style_engine.styled_button(
+                item.key[:28], icon_key=item.key,
+                fallback=item.fallback_unicode,
+                callback_data=f"pb:emoji:pick:{item.id}",
+            )
+        ])
+    nav = []
+    if page:
+        nav.append(_btn("⬅️ قبلی", f"pb:emoji:page:{page-1}"))
+    if page + 1 < pages:
+        nav.append(_btn("بعدی ➡️", f"pb:emoji:page:{page+1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([_btn("⚪ بدون ایموجی پرمیوم", "pb:emoji:skip")])
+    rows.append([_btn("↩️ بازگشت", "pb:editor")])
+    await message.answer(
+        "✨ <b>ایموجی پرمیوم دکمه</b>\n\n"
+        "یکی از ایموجی‌های ثبت‌شده در کتابخانه ربات را انتخاب کن، "
+        "یا بدون ایموجی ادامه بده.\n"
+        f"صفحه {page+1} از {pages}",
+        reply_markup=_kb(rows),
+    )
+
+
 @post_buttons_router.callback_query(F.data.startswith("pb:style:"))
 async def post_style(callback: CallbackQuery, state: FSMContext):
     if not _owner(callback):
@@ -401,14 +506,48 @@ async def post_style(callback: CallbackQuery, state: FSMContext):
     style = callback.data.rsplit(":", 1)[-1]
     if style not in ("primary", "success", "default"):
         return await callback.answer("رنگ نامعتبر.", show_alert=True)
-    buttons = list(data.get("buttons", []))
-    if len(buttons) >= MAX_BUTTONS:
+    if len(data.get("buttons", [])) >= MAX_BUTTONS:
         return await callback.answer("تعداد دکمه‌ها به سقف رسید.", show_alert=True)
-    buttons.append({"title": data["pending_title"], "url": data["pending_url"],
-                    "style": None if style == "default" else style})
-    await state.update_data(buttons=buttons, pending_title=None, pending_url=None)
-    await state.set_state(None)
-    await _editor(callback.message, state)
+    await state.update_data(pending_style=None if style == "default" else style)
+    await _premium_button_picker(callback.message, state)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("pb:emoji:page:"))
+async def post_premium_emoji_page(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    data = await state.get_data()
+    if not data.get("pending_title") or not data.get("pending_url"):
+        return await callback.answer("پیش‌نویس دکمه وجود ندارد.", show_alert=True)
+    try:
+        page = int(str(callback.data).rsplit(":", 1)[-1])
+    except ValueError:
+        return await callback.answer("صفحه نامعتبر است.", show_alert=True)
+    await _premium_button_picker(callback.message, state, page)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("pb:emoji:pick:"))
+async def post_premium_emoji_pick(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    try:
+        emoji_id = int(str(callback.data).rsplit(":", 1)[-1])
+    except ValueError:
+        return await callback.answer("ایموجی نامعتبر است.", show_alert=True)
+    item = await style_engine.get_emoji_by_id(emoji_id)
+    if item is None or not item.enabled:
+        return await callback.answer("این ایموجی در کتابخانه غیرفعال است.", show_alert=True)
+    await _finish_post_button(state, callback.message, emoji=item)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data == "pb:emoji:skip")
+async def post_premium_emoji_skip(callback: CallbackQuery, state: FSMContext):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    await _finish_post_button(state, callback.message)
     await callback.answer()
 
 
@@ -538,14 +677,20 @@ async def _validate_destination_for_sale(value: str) -> str:
     if not _allowed_destination(raw):
         raise ValueError(
             "مقصد باید service_ID، plan_ID، buy_reseller، buy_fastly، "
-            "free_trial، support یا لینک کامل https باشد."
+            "free_trial، support، trialcfg_ID، trialpanel_ID یا لینک کامل https باشد."
         )
-    if raw.startswith(("service_", "plan_")):
+    if raw.startswith(("service_", "plan_", "trialcfg_", "trialpanel_")):
         import config
         if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
             raise ValueError("لینک مستقیم پلن/سرویس فقط در Rebecca فعال است.")
         from product_catalog import product_catalog
-        if raw.startswith("service_"):
+        if raw.startswith(("trialcfg_", "trialpanel_")):
+            trial_type = "config" if raw.startswith("trialcfg_") else "panel"
+            catalog_id = int(raw.split("_", 1)[1])
+            record = await _trial_target(catalog_id, trial_type)
+            if record is None:
+                raise ValueError("تست این پنل فعال نیست یا در دسترس نیست.")
+        elif raw.startswith("service_"):
             category_id = int(raw[8:])
             categories = await product_catalog.categories(
                 active_only=True, sellable_only=True,
@@ -566,6 +711,69 @@ async def _validate_destination_for_sale(value: str) -> str:
     return raw
 
 
+async def _trial_target(catalog_id: int, trial_type: str):
+    """Use only the central Rebecca trial catalog and enabled trial switches."""
+    import config
+    from product_catalog import product_catalog
+    from service_marketplace_service import service_marketplace_service
+
+    if trial_type not in {"config", "panel"}:
+        return None
+    if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
+        return None
+    service = next(
+        (item for item in await service_marketplace_service.trial_services(trial_type)
+         if int(item.id) == int(catalog_id)),
+        None,
+    )
+    if service is None:
+        return None
+    category = await product_catalog.get_category_by_service(service.rebecca_service_id)
+    if not category or not category.is_active or not category.provider_enabled:
+        return None
+    if trial_type == "panel":
+        from trial_experience_service import trial_experience_service
+        settings = await trial_experience_service.get_panel_trial_settings()
+    else:
+        from operations_service import operations_service
+        settings = await operations_service.get_trial_settings()
+    if not settings.get("enabled"):
+        return None
+    return service, category
+
+
+async def _open_direct_trial_deeplink(message: Message, payload: str) -> None:
+    """Open scoped trial confirmation, never issue from /start automatically."""
+    trial_type = "config" if payload.startswith("trialcfg_") else "panel"
+    try:
+        catalog_id = int(payload.split("_",1)[1])
+    except (ValueError, TypeError, IndexError):
+        return await message.answer("لینک تست نامعتبر است.")
+    target = await _trial_target(catalog_id, trial_type)
+    from handlers.home_navigation import has_admin_account
+    home = ("back_to_admin_main" if await has_admin_account(int(message.from_user.id))
+            else "public_back_main")
+    if target is None:
+        return await message.answer(
+            "⛔ تست این پنل فعلاً فعال نیست یا پنل از دسترس خارج شده.",
+            reply_markup=_kb([[_btn("🧪 انتخاب سایر تست‌ها", "trialv2:root")]]),
+        )
+    service, category = target
+    callback = (f"trialv2:cfg:{catalog_id}" if trial_type == "config"
+                else f"trialv2:panel:{catalog_id}")
+    title = "کانفیگ رایگان" if trial_type == "config" else "نمایندگی آزمایشی"
+    await message.answer(
+        f"🧪 <b>{title}</b>\n\n"
+        f"سرویس: <b>{escape(category.name)}</b>\n\n"
+        "برای ادامه، دکمه زیر را انتخاب کن. محدودیت‌های تست و "
+        "زمان انتظار قبلی همچنان اعمال می‌شوند.",
+        reply_markup=_kb([
+            [_btn(f"✅ ادامه تست {title}", callback, "success")],
+            [_btn("⬅️ صفحه اصلی", home)],
+        ]),
+    )
+
+
 @post_buttons_router.message(Command("linkadd"), F.chat.type == "private")
 async def custom_link_add(message: Message):
     """Owner creates a stable campaign alias, e.g. /linkadd winter plan_42."""
@@ -576,7 +784,7 @@ async def custom_link_add(message: Message):
         return await message.answer(
             "🔗 فرمت ساخت لینک:\n<code>/linkadd winter plan_42</code>\n\n"
             "مقصد می‌تواند service_ID، plan_ID، buy_reseller، buy_fastly، "
-            "free_trial، support یا آدرس کامل https باشد."
+            "free_trial، support، trialcfg_ID، trialpanel_ID یا آدرس کامل https باشد."
         )
     try:
         slug = _custom_slug(parts[1])
@@ -630,6 +838,8 @@ async def custom_links_menu(message: Message):
         reply_markup=_kb([
             [_btn("🔌 انتخاب سرویس", "dl:cats")],
             [_btn("📦 انتخاب پلن مشخص", "dl:plans")],
+            [_btn("🧪 لینک تست کانفیگ هر پنل", "dl:trial:config")],
+            [_btn("🧩 لینک تست نمایندگی هر پنل", "dl:trial:panel")],
         ]),
     )
 
@@ -665,6 +875,79 @@ async def deep_link_admin_menu(callback: CallbackQuery):
         await _link_admin_categories(
             callback.message, selecting_plan=callback.data == "dl:plans",
         )
+    await callback.answer()
+
+
+async def _trial_links_picker(message: Message, trial_type: str, *, editor: bool = False):
+    from service_marketplace_service import service_marketplace_service
+    from product_catalog import product_catalog
+    import config
+    if str(config.PANEL_PROVIDER or "").lower() != "rebecca":
+        return await message.edit_text("این بخش فقط برای پنل Rebecca در دسترس است.")
+    from product_catalog import product_catalog
+    if trial_type == "panel":
+        from trial_experience_service import trial_experience_service
+        settings = await trial_experience_service.get_panel_trial_settings()
+    else:
+        from operations_service import operations_service
+        settings = await operations_service.get_trial_settings()
+    services = (await service_marketplace_service.trial_services(trial_type)
+                if settings.get("enabled") else [])
+    rows = []
+    for service in services:
+        category = await product_catalog.get_category_by_service(service.rebecca_service_id)
+        if not category or not category.is_active or not category.provider_enabled:
+            continue
+        cb = (f"pb:trialpick:{trial_type}:{int(service.id)}" if editor else
+              f"dl:triallink:{trial_type}:{int(service.id)}")
+        rows.append([_btn(f"🧪 {category.name[:36]}", cb)])
+        if len(rows) >= 45:
+            break
+    back = "pb:editor" if editor else "dl:home"
+    rows.append([_btn("⬅️ بازگشت", back)])
+    await message.edit_text(
+        ("🧪 تست کانفیگ" if trial_type == "config" else "🧩 تست نمایندگی")
+        + "\n\nپنل دارای تست فعال را انتخاب کن:"
+        + ("\n\nپنل واجد شرایطی پیدا نشد." if len(rows) == 1 else ""),
+        reply_markup=_kb(rows),
+    )
+
+
+@post_buttons_router.callback_query(F.data.startswith("dl:trial:"))
+async def deep_link_trial_picker(callback: CallbackQuery):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    trial_type = str(callback.data or "").split(":")[-1]
+    if trial_type not in {"config", "panel"}:
+        return await callback.answer("نوع تست نامعتبر است.", show_alert=True)
+    await _trial_links_picker(callback.message, trial_type)
+    await callback.answer()
+
+
+@post_buttons_router.callback_query(F.data.startswith("dl:triallink:"))
+async def deep_link_trial_service(callback: CallbackQuery):
+    if not _owner(callback):
+        return await callback.answer("غیرمجاز", show_alert=True)
+    parts = str(callback.data or "").split(":")
+    if len(parts) != 4 or parts[2] not in {"config", "panel"}:
+        return await callback.answer("تست نامعتبر است.", show_alert=True)
+    try:
+        catalog_id = int(parts[3])
+    except ValueError:
+        return await callback.answer("پنل نامعتبر است.", show_alert=True)
+    target = await _trial_target(catalog_id, parts[2])
+    if not target:
+        return await callback.answer("تست این پنل فعلاً فعال نیست.", show_alert=True)
+    username = await _bot_username(callback.message)
+    slug = f"trialcfg_{catalog_id}" if parts[2] == "config" else f"trialpanel_{catalog_id}"
+    url = _link_url(username, slug)
+    await callback.message.edit_text(
+        f"🧪 <b>{escape(target[1].name)}</b>\n"
+        f"لینک تست {'کانفیگ' if parts[2]=='config' else 'نمایندگی'}:\n\n"
+        f"<code>{escape(url)}</code>\n\n"
+        f"نام دلخواه برای لینک:\n<code>/linkadd mytrial {slug}</code>",
+        reply_markup=_kb([[_btn("⬅️ پنل‌های تست", f"dl:trial:{parts[2]}")]]),
+    )
     await callback.answer()
 
 
@@ -867,7 +1150,7 @@ async def _custom_destination_for_start(message: Message, payload: str) -> str |
 
 @post_buttons_router.message(
     F.chat.type == "private",
-    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial|promax|support|service_[1-9]\d*|plan_[1-9]\d*|go_[a-z][a-z0-9_]{1,31})\s*$"),
+    F.text.regexp(r"^/start(?:@\w+)?\s+(?:buy_reseller|buy_fastly|free_trial|promax|support|service_[1-9]\d*|plan_[1-9]\d*|trialcfg_[1-9]\d*|trialpanel_[1-9]\d*|go_[a-z][a-z0-9_]{1,31})\s*$"),
 )
 async def channel_purchase_deeplink(message: Message, state: FSMContext):
     """Reuse the existing checkout callbacks and the protected Fastly storefront."""
@@ -881,6 +1164,9 @@ async def channel_purchase_deeplink(message: Message, state: FSMContext):
             "این لینک غیرفعال یا نامعتبر است. از /start وارد فروشگاه شو."
         )
     payload = resolved
+    if payload.startswith(("trialcfg_", "trialpanel_")):
+        await _open_direct_trial_deeplink(message, payload)
+        return
     if payload == "support":
         from handlers.support_v2 import _render_support_home
         draft = await message.answer("🎧 پشتیبانی")
