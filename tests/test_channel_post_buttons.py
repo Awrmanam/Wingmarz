@@ -202,3 +202,136 @@ async def test_trial_deeplink_reuses_existing_trial_picker(monkeypatch):
     state = SimpleNamespace(clear=AsyncMock())
     await mod.channel_purchase_deeplink(msg, state)
     picker.assert_awaited_once_with(stub, 14)
+
+
+
+def test_promax_deeplink_selects_only_published_pro_max_category():
+    items = [
+        SimpleNamespace(id=1, name="Economy"),
+        SimpleNamespace(id=2, name="Pro Max · V2Ray"),
+        SimpleNamespace(id=3, name="Direct"),
+    ]
+    assert [x.id for x in mod._promax_category_candidates(items)] == [2]
+    items.append(SimpleNamespace(id=4, name="ProMax"))
+    # Prefer the exact public product match when present.
+    assert [x.id for x in mod._promax_category_candidates(items)] == [4]
+    assert [x.id for x in mod._promax_category_candidates([
+        SimpleNamespace(id=10, name="پرومکس"),
+    ])] == [10]
+
+
+@pytest.mark.asyncio
+async def test_promax_start_opens_exact_active_category_and_preserves_checkout(monkeypatch):
+    from handlers import home_navigation, plan_storefront
+    from product_catalog import product_catalog
+    import config
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "rebecca")
+    monkeypatch.setattr(home_navigation, "has_admin_account", AsyncMock(return_value=False))
+    categories = AsyncMock(return_value=[
+        SimpleNamespace(id=8, name="ProMax", is_active=True),
+        SimpleNamespace(id=9, name="Economy", is_active=True),
+    ])
+    monkeypatch.setattr(product_catalog, "categories", categories)
+    render = AsyncMock()
+    monkeypatch.setattr(plan_storefront, "_render_category", render)
+    draft = SimpleNamespace(edit_text=AsyncMock())
+    message = SimpleNamespace(
+        text="/start promax", from_user=SimpleNamespace(id=42),
+        answer=AsyncMock(return_value=draft),
+    )
+    state = SimpleNamespace(clear=AsyncMock())
+    await mod.channel_purchase_deeplink(message, state)
+    render.assert_awaited_once_with(draft, "p", 8)
+    categories.assert_awaited_once_with(active_only=True, sellable_only=True)
+    state.clear.assert_awaited_once()
+    assert message.answer.await_count == 1
+    # Existing reseller accounts use the admin checkout callbacks.
+    home_navigation.has_admin_account.return_value = True
+    render.reset_mock()
+    await mod.channel_purchase_deeplink(message, state)
+    render.assert_awaited_once_with(draft, "a", 8)
+
+
+@pytest.mark.asyncio
+async def test_direct_service_deeplink_uses_catalog_id_not_rebecca_service_id(monkeypatch):
+    from handlers import home_navigation, plan_storefront
+    from product_catalog import product_catalog
+    import config
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "rebecca")
+    monkeypatch.setattr(home_navigation, "has_admin_account", AsyncMock(return_value=False))
+    monkeypatch.setattr(product_catalog, "categories", AsyncMock(return_value=[
+        SimpleNamespace(id=12, name="ProMax"),
+        SimpleNamespace(id=13, name="Economy"),
+    ]))
+    render = AsyncMock()
+    monkeypatch.setattr(plan_storefront, "_render_category", render)
+    draft = SimpleNamespace(edit_text=AsyncMock())
+    message = SimpleNamespace(
+        text="/start service_13", from_user=SimpleNamespace(id=42),
+        answer=AsyncMock(return_value=draft),
+    )
+    await mod.channel_purchase_deeplink(
+        message, SimpleNamespace(clear=AsyncMock()),
+    )
+    render.assert_awaited_once_with(draft, "p", 13)
+
+
+@pytest.mark.asyncio
+async def test_promax_unavailable_does_not_open_another_panel(monkeypatch):
+    from handlers import home_navigation, plan_storefront
+    from product_catalog import product_catalog
+    import config
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "rebecca")
+    monkeypatch.setattr(home_navigation, "has_admin_account", AsyncMock(return_value=False))
+    monkeypatch.setattr(product_catalog, "categories", AsyncMock(return_value=[
+        SimpleNamespace(id=4, name="Economy"),
+    ]))
+    render = AsyncMock()
+    monkeypatch.setattr(plan_storefront, "_render_category", render)
+    draft = SimpleNamespace(edit_text=AsyncMock())
+    msg = SimpleNamespace(
+        text="/start promax", from_user=SimpleNamespace(id=42),
+        answer=AsyncMock(return_value=draft),
+    )
+    await mod.channel_purchase_deeplink(msg, SimpleNamespace(clear=AsyncMock()))
+    render.assert_not_awaited()
+    assert "پلن فعالی" in draft.edit_text.await_args.args[0]
+    buttons = draft.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
+    assert buttons[0][0].callback_data == "planmarket:root:p"
+
+
+@pytest.mark.asyncio
+async def test_promax_variants_show_promax_only_without_guessing(monkeypatch):
+    from handlers import home_navigation, plan_storefront
+    from product_catalog import product_catalog
+    import config
+    monkeypatch.setattr(config, "PANEL_PROVIDER", "rebecca")
+    monkeypatch.setattr(home_navigation, "has_admin_account", AsyncMock(return_value=False))
+    monkeypatch.setattr(product_catalog, "categories", AsyncMock(return_value=[
+        SimpleNamespace(id=8, name="ProMax Europe"),
+        SimpleNamespace(id=9, name="ProMax Global"),
+        SimpleNamespace(id=10, name="Economy"),
+    ]))
+    render = AsyncMock()
+    monkeypatch.setattr(plan_storefront, "_render_category", render)
+    draft = SimpleNamespace(edit_text=AsyncMock())
+    msg = SimpleNamespace(
+        text="/start promax", from_user=SimpleNamespace(id=42),
+        answer=AsyncMock(return_value=draft),
+    )
+    await mod.channel_purchase_deeplink(msg, SimpleNamespace(clear=AsyncMock()))
+    render.assert_not_awaited()
+    buttons = draft.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
+    assert [b.callback_data for row in buttons for b in row] == [
+        "planmarket:c:p:8",
+        "planmarket:c:p:9",
+        "planmarket:root:p",
+    ]
+
+
+def test_promax_handler_precedes_generic_start_handler():
+    import pathlib
+    bot_code = pathlib.Path("bot.py").read_text(encoding="utf-8")
+    assert bot_code.index("self.dp.include_router(post_buttons_router)") < bot_code.index(
+        "self.dp.include_router(style_admin_router)"
+    )
