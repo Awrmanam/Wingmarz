@@ -100,7 +100,7 @@ async def test_trial_target_uses_enabled_category_service_and_global_switch(monk
     cat.provider_enabled=True
     operations_service.get_trial_settings.return_value={"enabled":False}
     assert await mod._trial_target(3,"config") is None
-    config.PANEL_PROVIDER="marzban"
+    monkeypatch.setattr(config,"PANEL_PROVIDER","marzban")
     assert await mod._trial_target(3,"panel") is None
 
 
